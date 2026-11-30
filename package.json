@@ -8,7 +8,7 @@
   ],
   "scripts": {
     "build": "npm run build -w packages/saml2-sp-nodejs",
-    "test": "node scripts/ensure-iya-pep.mjs && npm test -w packages/saml2-sp-nodejs && node --test scripts/*.test.mjs scripts/*.test.ts",
+    "test": "npm test -w packages/saml2-sp-nodejs && node --test scripts/*.test.mjs scripts/*.test.ts",
     "start": "node demo/server.ts",
     "generate-keys": "node packages/saml2-sp-nodejs/src/cli.ts generate-keys --config demo/saml.json",
     "generate-metadata": "node packages/saml2-sp-nodejs/src/cli.ts metadata --config demo/saml.json --out demo/generated/sp-metadata.xml",

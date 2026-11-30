@@ -34,8 +34,8 @@ export { MemorySessionIndex, trackedFrom, DEFAULT_SUBJECT_ATTRIBUTE } from './ss
 export type { SessionIndex, TrackedSession } from './ssf/session-index.ts';
 export { EVENT, CAEP_EVENTS, RISC_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_ENDING_EVENTS, subjectOf } from './ssf/events.ts';
 export {
-  POLICIES_CHANGED_EVENT, AMR_ATTRIBUTES, LocalDecision, deny, unavailable, pepSection, subjectOf as pepSubjectOf,
-  wantsEvents, statusMap, jwkThumbprint, pemThumbprint, sameThumbprint, buildPep, engineSubject, engineAccess, decisionKind,
+  POLICIES_CHANGED_EVENT, AMR_ATTRIBUTES, IYA_PEP_SPEC, NOT_INSTALLED as PEP_NOT_INSTALLED, deny, unavailable, expandPlaceholder, pepSection, subjectOf as pepSubjectOf,
+  wantsEvents, statusMap, jwkThumbprint, pemThumbprint, sameThumbprint, buildPep, engineSubject, engineAccess,
 } from './pep/saml-pep.ts';
-export type { AccessRequest, AccessDecision, PepSubject, PepHandle, PepEngine, BuiltPep } from './pep/saml-pep.ts';
+export type { AccessRequest, AccessDecision, Decision, Obligation, PepSubject, PepHandle, PepEngine, BuiltPep } from './pep/saml-pep.ts';
 export type { SubjectRef } from './ssf/events.ts';

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //
 // The embedded PEP against a stub PDP. These tests load `iya-pep`. When that package cannot be
-// loaded they fail with "npm test could not load iya-pep" rather than being skipped.
+// loaded they fail with the "iya-pep package is not installed" refusal rather than being skipped.
 
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
@@ -12,10 +12,10 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { SamlError, ServiceProvider, buildPep, decisionKind, type SamlLogin } from '../src/index.ts';
+import { SamlError, ServiceProvider, buildPep, type SamlLogin } from '../src/index.ts';
 import { ACS, SP_CERT, SP_ENTITY, SP_KEY, idpMetadata } from './stub-idp.ts';
 
-const MISSING = 'npm test could not load iya-pep';
+const MISSING = 'npm test could not load iya-pep (a dev dependency: run npm ci)';
 
 const READ_ONLY = '<Policy xmlns="urn:oasis:names:tc:xacml:3.0:core:schema:wd-17" PolicyId="orders" Version="1.0" RuleCombiningAlgId="urn:oasis:names:tc:xacml:3.0:rule-combining-algorithm:deny-unless-permit"><Target/><Rule RuleId="read" Effect="Permit"><Target><AnyOf><AllOf><Match MatchId="urn:oasis:names:tc:xacml:1.0:function:string-equal"><AttributeValue DataType="http://www.w3.org/2001/XMLSchema#string">read</AttributeValue><AttributeDesignator Category="urn:oasis:names:tc:xacml:3.0:attribute-category:action" AttributeId="urn:oasis:names:tc:xacml:1.0:action:action-id" DataType="http://www.w3.org/2001/XMLSchema#string" MustBePresent="false"/></Match></AllOf></AnyOf></Target></Rule></Policy>';
 
@@ -132,13 +132,13 @@ describe('iya-pep engine', () => {
       assert.ok(pep);
       assert.equal(pep.config().signals, false);
       const closed = await sp.decide(who(), { action: 'read', resourceType: 'order', resourceId: '42' });
-      assert.equal(decisionKind(closed), 'Unavailable');
+      assert.equal(closed.kind, 'Unavailable');
       policiesUp = true;
       const deadline = Date.now() + 8000;
       while (Date.now() < deadline && !holds(pep)) await new Promise((r) => setTimeout(r, 100));
       assert.equal(holds(pep), true, `the poll pulled once the service answered: ${JSON.stringify(pep.status())}`);
       assert.equal((await sp.decide(who(), { action: 'read', resourceType: 'order', resourceId: '42' })).isPermit(), true);
-      assert.equal(decisionKind(await sp.decide(who(), { action: 'write', resourceType: 'order', resourceId: '42' })), 'Deny');
+      assert.equal((await sp.decide(who(), { action: 'write', resourceType: 'order', resourceId: '42' })).kind, 'Deny');
       assert.equal((await sp.decide(who(), { action: 'read', resourceType: 'order', resourceId: '42' })).httpStatus(), 200);
       assert.equal((await sp.decide(who(), { action: 'write', resourceType: 'order', resourceId: '42' })).httpStatus(), 403);
       assert.equal(evaluation, 0, 'decided in process');

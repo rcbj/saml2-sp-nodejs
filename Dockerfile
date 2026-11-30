@@ -19,14 +19,15 @@ COPY package.json package-lock.json ./
 COPY packages/saml2-sp-nodejs/package.json packages/saml2-sp-nodejs/
 COPY demo/package.json demo/
 RUN npm ci --workspaces --include-workspace-root --ignore-scripts
+# iya-pep (an optional peer dependency, pinned to a commit; the demo depends on it): --ignore-scripts
+# skips its `prepare`, so it has no dist (ensure-iya-pep.mjs says why). This builds the commit the
+# lockfile names, before the library's build, which reads its types. The demo stage copies dist
+# alone; no other package's install scripts run. The test stage inherits it.
+COPY scripts/ensure-iya-pep.mjs scripts/
+RUN node scripts/ensure-iya-pep.mjs && test -f node_modules/iya-pep/dist/index.js
 COPY packages/saml2-sp-nodejs/tsconfig.json packages/saml2-sp-nodejs/
 COPY packages/saml2-sp-nodejs/src packages/saml2-sp-nodejs/src
 RUN npm run build -w packages/saml2-sp-nodejs
-# iya-pep's dist: an install from git leaves none (ensure-iya-pep.mjs says why). This builds the
-# commit the lockfile names, and the demo stage copies dist alone; no other package's install
-# scripts run. The test stage inherits it, so npm test's own call finds dist and returns.
-COPY scripts/ensure-iya-pep.mjs scripts/
-RUN node scripts/ensure-iya-pep.mjs && test -f node_modules/iya-pep/dist/index.js
 
 # The unit suite. Not the demo image: nothing later copies this stage.
 FROM build AS test

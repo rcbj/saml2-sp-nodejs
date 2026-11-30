@@ -1,6 +1,6 @@
 # saml2-sp-nodejs
 
-A SAML 2.0 service provider for a traditional Node.js application, and a CAEP and RISC receiver. It sends a signed AuthnRequest, accepts the response on HTTP-POST, HTTP-Redirect, and HTTP-Artifact, validates the assertion strictly, and decrypts it when it is encrypted. It is TypeScript, usable from JavaScript. Runtime dependencies are `xml-crypto`, `@xmldom/xmldom`, and `iya-pep` (loaded only when a `pep` section is present).
+A SAML 2.0 service provider for a traditional Node.js application, and a CAEP and RISC receiver. It sends a signed AuthnRequest, accepts the response on HTTP-POST, HTTP-Redirect, and HTTP-Artifact, validates the assertion strictly, and decrypts it when it is encrypted. It is TypeScript, usable from JavaScript. Runtime dependencies are `xml-crypto`, `@xmldom/xmldom`, and, optionally, `iya-pep`: an optional peer dependency pinned to a commit (peerDependencies, devDependencies, the demo's dependencies and the lockfile all name it), loaded only when a `pep` section is present; a `pep` section without it is refused.
 
 [wsfed-caep-nodejs](https://github.com/rcbj/wsfed-caep-nodejs) follows this layout, with WS-Federation in place of these HTTP bindings.
 

@@ -4,7 +4,7 @@
 // and the env-gated live comparison. It does not load iya-pep.
 
 import { readFileSync } from 'node:fs';
-import { decisionKind, type AccessDecision, type AccessRequest, type SamlLogin, type ServiceProvider } from '../src/index.ts';
+import { type Decision, type AccessRequest, type SamlLogin, type ServiceProvider } from '../src/index.ts';
 import { MemorySessionIndex } from '../src/ssf/session-index.ts';
 import { IDP_ENTITY } from './stub-idp.ts';
 
@@ -18,7 +18,7 @@ export const TABLE = JSON.parse(readFileSync(new URL('./authzen/cases.json', imp
 };
 
 const SESSION = 'L-authzen';
-const MISSING = 'npm test could not load iya-pep';
+const MISSING = 'npm test could not load iya-pep (a dev dependency: run npm ci)';
 
 export async function requireEngine(): Promise<void> {
   try {
@@ -98,7 +98,7 @@ export function accessOf(row: Record<string, unknown>): AccessRequest {
   return out;
 }
 
-export async function ask(sp: ServiceProvider, row: Record<string, unknown>): Promise<AccessDecision> {
+export async function ask(sp: ServiceProvider, row: Record<string, unknown>): Promise<Decision> {
   const who = loginOf(row);
   const access = accessOf(row);
   if (row.session === undefined) return sp.decide(who, access);
@@ -107,15 +107,12 @@ export async function ask(sp: ServiceProvider, row: Record<string, unknown>): Pr
   return sp.decideSession(index, SESSION, who, access);
 }
 
-function obligationsOf(decision: AccessDecision): Array<{ type: unknown; properties: unknown }> {
-  return decision.obligations().map((item) => {
-    const obligation = (item ?? {}) as { type?: unknown; kind?: unknown; properties?: unknown };
-    return { type: obligation.type ?? obligation.kind, properties: obligation.properties ?? {} };
-  });
+function obligationsOf(decision: Decision): Array<{ type: unknown; properties: unknown }> {
+  return decision.obligations.map((obligation) => ({ type: obligation.kind, properties: obligation.properties }));
 }
 
-export function answerOf(decision: AccessDecision): { decision: string; obligations?: Array<{ type: unknown; properties: unknown }> } {
-  const kind = decisionKind(decision);
+export function answerOf(decision: Decision): { decision: string; obligations?: Array<{ type: unknown; properties: unknown }> } {
+  const kind = decision.kind;
   if (kind === 'Permit') return { decision: 'Permit', obligations: obligationsOf(decision) };
   return { decision: kind };
 }

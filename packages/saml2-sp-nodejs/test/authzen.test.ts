@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //
 // The AuthZEN case table through a local-mode service provider and a stub PDP. Loads iya-pep; when that
-// package is missing the test fails with "npm test could not load iya-pep".
+// package is missing the test fails rather than being skipped.
 
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
@@ -124,7 +124,7 @@ describe('authzen table', () => {
           const decision = await ask(sp, row);
           const answer = answerOf(decision);
           const want = row.expect as { decision: string; obligations?: Array<{ type: unknown; properties: unknown }> };
-          if (!isExpected(answer, want)) failures.push(`${String(row.name)} [${phase}]: ${JSON.stringify(answer)} (${decision.why()}), the table says ${JSON.stringify(want)}`);
+          if (!isExpected(answer, want)) failures.push(`${String(row.name)} [${phase}]: ${JSON.stringify(answer)} (${decision.why}), the table says ${JSON.stringify(want)}`);
         }
       } finally {
         await sp?.pep()?.stop?.();

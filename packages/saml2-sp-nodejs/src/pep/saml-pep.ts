@@ -3,14 +3,19 @@
 //
 // Wires the shared `iya-pep` package into this service provider. The PEP knows no SAML: this module
 // fills the `pep` section's defaults, refuses a key this library already uses, and turns a validated
-// sign-in into the PEP's subject. `iya-pep` is imported only when a PEP is built, so a configuration
-// with no `pep` section never loads it.
+// sign-in into the PEP's subject. `iya-pep` is an optional peer dependency: it is imported only when
+// a PEP is built, so a configuration with no `pep` section never needs it, and a `pep` section
+// without it is refused at load. Only its types are imported statically, and they are erased.
 
 import { createHash, createPrivateKey, createPublicKey } from 'node:crypto';
 import { isAbsolute, resolve } from 'node:path';
 import { SamlError } from '../errors.ts';
 import type { SamlLogin } from '../response.ts';
 import { usernameOf } from '../response.ts';
+import type { Decision } from 'iya-pep';
+
+/** The package's decision, re-exported: every library returns this one shape, as in Rust. */
+export type { Decision, Obligation } from 'iya-pep';
 
 /** The event a receiver asks for when the PEP wants policy events. */
 export const POLICIES_CHANGED_EVENT = 'urn:iya:sts:secevent:event-type:pep-policies-changed';
@@ -31,57 +36,56 @@ export interface AccessRequest {
   context?: Record<string, unknown>;
 }
 
-/** What a decision answers, whether it came from the engine or from this module. */
-export interface AccessDecision {
-  isPermit(): boolean;
-  why(): string;
-  /** 200 only for a permit. A deny and an unavailable decision are both 403. */
-  httpStatus(): number;
-  kind(): unknown;
-  obligations(): unknown[];
-}
+/** The name this library's decision had before it re-exported the package's. */
+export type AccessDecision = Decision;
 
-/** A decision that did not ask the engine. */
-export class LocalDecision implements AccessDecision {
-  readonly #kind: 'Permit' | 'Deny' | 'Unavailable';
-  readonly #why: string;
-  readonly #obligations: unknown[];
+/**
+ * The iya-pep commit this library is built and tested with, as `peerDependencies` names it. A
+ * `pep` section without the package installed is refused with this, saying how to enable it.
+ */
+export const IYA_PEP_SPEC = 'github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34';
 
-  constructor(kind: 'Permit' | 'Deny' | 'Unavailable', why: string, obligations: unknown[] = []) {
-    this.#kind = kind;
-    this.#why = why;
-    this.#obligations = obligations;
-  }
+/** The refusal of a `pep` section when the iya-pep package is not installed. */
+export const NOT_INSTALLED = `pep is configured, and the iya-pep package is not installed; install it to enable the embedded PEP: npm install ${IYA_PEP_SPEC}`;
 
-  isPermit(): boolean {
-    return this.#kind === 'Permit';
-  }
+/** The package's `Decision` class, once the package has been loaded. */
+let decisionClass: { deny(why: string): Decision; unavailable(why: string): Decision } | undefined;
 
-  why(): string {
-    return this.#why;
-  }
-
-  httpStatus(): number {
-    return this.#kind === 'Permit' ? 200 : 403;
-  }
-
-  kind(): 'Permit' | 'Deny' | 'Unavailable' {
-    return this.#kind;
-  }
-
-  obligations(): unknown[] {
-    return this.#obligations;
-  }
+/**
+ * A decision this library makes without asking the engine. It is the package's `Decision` when the
+ * package has been loaded; when it cannot be (no `pep` section and no package), an object of the
+ * same shape, so a caller reads one shape either way.
+ */
+function own(kind: 'Deny' | 'Unavailable', why: string): Decision {
+  if (decisionClass) return kind === 'Deny' ? decisionClass.deny(why) : decisionClass.unavailable(why);
+  return Object.freeze({
+    kind,
+    why,
+    obligations: [],
+    advice: [],
+    isPermit: () => false,
+    httpStatus: () => 403,
+  }) as unknown as Decision;
 }
 
 /** A Deny that did not ask the engine: no session, or one that has ended. */
-export function deny(why: string): AccessDecision {
-  return new LocalDecision('Deny', why);
+export function deny(why: string): Decision {
+  return own('Deny', why);
 }
 
-/** No PEP is configured, so nothing is permitted. */
-export function unavailable(why: string): AccessDecision {
-  return new LocalDecision('Unavailable', why);
+/** No decision could be made (no PEP is configured): nothing is permitted. */
+export function unavailable(why: string): Decision {
+  return own('Unavailable', why);
+}
+
+/** Loads iya-pep for its `Decision` when it is installed, so {@link deny} and {@link unavailable} return it. Never throws. */
+export async function loadDecision(): Promise<void> {
+  if (decisionClass) return;
+  try {
+    await loadEngine();
+  } catch {
+    // Not installed: deny() and unavailable() answer with the same shape.
+  }
 }
 
 /** The PEP's subject for a validated SAML sign-in, before it is handed to the engine. */
@@ -100,7 +104,9 @@ export function pepSection(config: { pep?: unknown; signals?: unknown; ssf?: unk
   if (typeof config.pep !== 'object' || Array.isArray(config.pep)) throw new SamlError('config', 'pep must be an object');
   const map: Record<string, unknown> = { ...(config.pep as Record<string, unknown>) };
   if (typeof map.assertionKey === 'string') {
-    const key = map.assertionKey;
+    // The PEP reads its key file itself (and again when it rotates), so it gets a path: placeholders
+    // expanded, then relative to the configuration file, as saml2-sp-rust does.
+    const key = expandPlaceholder(map.assertionKey, 'pep.assertionKey');
     map.assertionKey = !key || isAbsolute(key) ? key : resolve(baseDir, key);
   }
   if (!Object.prototype.hasOwnProperty.call(map, 'signals')) {
@@ -109,6 +115,27 @@ export function pepSection(config: { pep?: unknown; signals?: unknown; ssf?: unk
   }
   if (!Object.prototype.hasOwnProperty.call(map, 'tlsCa') && idpCaPem) map.tlsCa = idpCaPem;
   return map;
+}
+
+/**
+ * Expands an `env:NAME` or `file:PATH` placeholder, as saml2-sp-rust's `config::expand` does:
+ * `env:NAME` is the variable's value (which may itself be a placeholder), `file:PATH` is the path.
+ * A variable that is not set is refused, and so is nesting deeper than four.
+ */
+export function expandPlaceholder(value: string, what: string): string {
+  let current = value;
+  for (let seen = 0; current.startsWith('env:') || current.startsWith('file:'); seen += 1) {
+    if (seen >= 4) throw new SamlError('config', `${what}: the placeholder ${current} is nested too deeply`);
+    if (current.startsWith('env:')) {
+      const name = current.slice(4);
+      const got = name ? process.env[name] : undefined;
+      if (got === undefined) throw new SamlError('config', `${what}: environment variable ${name || current} is not set`);
+      current = got;
+    } else {
+      current = current.slice(5);
+    }
+  }
+  return current;
 }
 
 /** The PEP's subject for a validated sign-in. The id is the username, else the NameID. */
@@ -217,8 +244,9 @@ export interface PepEngine {
   fromJson(section: unknown, defaultPdpUrl: string, defaultApplication: string): unknown;
   user(id: string, properties: Record<string, unknown>): unknown;
   access(action: string, resourceType: string, resourceId: string): EngineAccess;
-  /** The thumbprint `keyThumbprint()` is taken from, when the package exports it. */
-  pemThumbprint?(pem: string): string | undefined;
+  /** The thumbprint `keyThumbprint()` is taken from. */
+  pemThumbprint(pem: string): string | undefined;
+  Decision: { deny(why: string): Decision; unavailable(why: string): Decision };
 }
 
 /** The package's PEP, before this module gives it the shape the rest of the library calls. */
@@ -227,7 +255,7 @@ interface EnginePep {
   keyThumbprint(): string;
   start(): void | Promise<void>;
   stop(): void | Promise<void>;
-  decide(subject: unknown, access: unknown): Promise<unknown> | unknown;
+  decide(subject: unknown, access: unknown): Promise<Decision>;
   onPolicyEvent(event: unknown): boolean | void | Promise<boolean | void>;
   setEventStream?(state: unknown): void;
   status(): unknown;
@@ -246,7 +274,7 @@ export interface PepHandle {
   start(): void | Promise<void>;
   stop?(): void | Promise<void>;
   /** Resolves: the engine's `decide` is asynchronous in both modes. */
-  decide(subject: unknown, access: unknown): Promise<AccessDecision>;
+  decide(subject: unknown, access: unknown): Promise<Decision>;
   onPolicyEvent(event: unknown): boolean | void | Promise<boolean | void>;
   setEventStream?(state: unknown): void;
   status(): unknown;
@@ -256,8 +284,6 @@ export interface BuiltPep {
   pep: PepHandle;
   engine: PepEngine;
 }
-
-const MISSING = 'npm test could not load iya-pep';
 
 function pepDetail(err: unknown): string {
   if (err && typeof err === 'object' && 'detail' in err) {
@@ -309,26 +335,30 @@ export async function buildPep(section: Record<string, unknown>, idpEntityId: st
 async function loadEngine(): Promise<PepEngine> {
   let mod: Record<string, unknown>;
   try {
-    // A variable specifier, so the compile does not require the package's types. Runtime still loads iya-pep.
+    // A variable specifier: the package is optional, so nothing resolves it until a PEP is built.
     const spec = 'iya-pep';
     mod = await import(spec) as Record<string, unknown>;
   } catch (err) {
-    throw new SamlError('config', MISSING, { cause: err });
+    const code = (err as { code?: unknown }).code;
+    if (code === 'ERR_MODULE_NOT_FOUND' || code === 'MODULE_NOT_FOUND') throw new SamlError('config', NOT_INSTALLED, { cause: err });
+    throw new SamlError('config', `iya-pep could not be loaded: ${pepDetail(err)}`, { cause: err });
   }
-  const nested = mod.default && typeof mod.default === 'object' ? mod.default as Record<string, unknown> : undefined;
-  const root = (mod.Pep ? mod : nested ?? mod) as Record<string, unknown>;
-  const Pep = root.Pep as PepEngine['Pep'] | undefined;
-  const fromJson = root.fromJson as PepEngine['fromJson'] | undefined;
-  const user = root.user as PepEngine['user'] | undefined;
-  const access = root.access as PepEngine['access'] | undefined;
-  const pemThumbprintOf = root.pemThumbprint as PepEngine['pemThumbprint'] | undefined;
-  if (!Pep?.create || !fromJson || !user || !access) throw new SamlError('config', MISSING);
-  return { Pep, fromJson, user, access, pemThumbprint: pemThumbprintOf };
+  const Pep = mod.Pep as PepEngine['Pep'] | undefined;
+  const fromJson = mod.fromJson as PepEngine['fromJson'] | undefined;
+  const user = mod.user as PepEngine['user'] | undefined;
+  const access = mod.access as PepEngine['access'] | undefined;
+  const pemThumbprintOf = mod.pemThumbprint as PepEngine['pemThumbprint'] | undefined;
+  const DecisionOf = mod.Decision as PepEngine['Decision'] | undefined;
+  if (!Pep?.create || !fromJson || !user || !access || !pemThumbprintOf || !DecisionOf?.deny || !DecisionOf.unavailable) {
+    throw new SamlError('config', `the installed iya-pep does not export what this library calls; install ${IYA_PEP_SPEC}`);
+  }
+  decisionClass = DecisionOf;
+  return { Pep, fromJson, user, access, pemThumbprint: pemThumbprintOf, Decision: DecisionOf };
 }
 
 /**
- * The engine's `config` is a property; callers here use a method. Its decision's
- * `why`, `kind` and `obligations` are properties, and `decide` returns a promise.
+ * The engine's `config` is a property; callers here use a method. Its decision is handed on as it
+ * is: the package's `Decision`.
  */
 function adaptPep(enginePep: EnginePep): PepHandle {
   return {
@@ -336,41 +366,23 @@ function adaptPep(enginePep: EnginePep): PepHandle {
     keyThumbprint: () => enginePep.keyThumbprint(),
     start: () => enginePep.start(),
     stop: () => enginePep.stop(),
-    decide: async (subject, access) => asAccessDecision(await enginePep.decide(subject, access)),
+    decide: async (subject, access) => {
+      try {
+        return await enginePep.decide(subject, access);
+      } catch (err) {
+        // The package's decide does not throw; if it did, that is a fault, and a fault is Unavailable.
+        return unavailable(pepDetail(err));
+      }
+    },
     onPolicyEvent: (event) => enginePep.onPolicyEvent(event),
     setEventStream: (state) => { enginePep.setEventStream?.(state); },
     status: () => enginePep.status(),
   };
 }
 
-function asAccessDecision(decision: unknown): AccessDecision {
-  if (!decision || typeof decision !== 'object') return unavailable('the PEP returned no decision');
-  const row = decision as {
-    isPermit?: () => boolean;
-    why?: (() => string) | string;
-    httpStatus?: () => number;
-    kind?: unknown;
-    obligations?: (() => unknown[]) | unknown[];
-  };
-  if (
-    typeof row.why === 'function' && typeof row.kind === 'function' && typeof row.obligations === 'function'
-    && typeof row.isPermit === 'function' && typeof row.httpStatus === 'function'
-  ) {
-    return row as AccessDecision;
-  }
-  const why = typeof row.why === 'function' ? String(row.why.call(row)) : typeof row.why === 'string' ? row.why : '';
-  const obligationsRaw = typeof row.obligations === 'function' ? row.obligations.call(row) : row.obligations;
-  const obligations = Array.isArray(obligationsRaw) ? obligationsRaw : [];
-  return new LocalDecision(decisionKind(row), why, obligations);
-}
-
 function sameEngineThumbprint(engine: PepEngine, pem: string | undefined, thumbprint: string): boolean {
   if (!pem || !thumbprint) return false;
-  if (engine.pemThumbprint) {
-    const theirs = engine.pemThumbprint(pem);
-    if (typeof theirs === 'string') return theirs === thumbprint;
-  }
-  return pemThumbprint(pem) === thumbprint;
+  return engine.pemThumbprint(pem) === thumbprint;
 }
 
 /** The engine's subject and access for one decision. */
@@ -384,17 +396,6 @@ export function engineAccess(engine: PepEngine, access: AccessRequest): unknown 
   if (access.resourceProperties) built.resourceProperties = access.resourceProperties;
   if (access.context) built.context = access.context;
   return built;
-}
-
-/** A decision's kind, spelled Permit, Deny or Unavailable. `kind` may be a method or the engine's property. */
-export function decisionKind(decision: { isPermit?: () => boolean; kind?: unknown }): 'Permit' | 'Deny' | 'Unavailable' {
-  if (typeof decision.isPermit === 'function' && decision.isPermit.call(decision)) return 'Permit';
-  const raw = decision.kind;
-  const kind = typeof raw === 'function' ? raw.call(decision) : raw;
-  const name = typeof kind === 'string' ? kind : kind && typeof kind === 'object' && 'name' in kind ? String((kind as { name: unknown }).name) : String(kind ?? '');
-  if (/^deny$/i.test(name)) return 'Deny';
-  if (/^permit$/i.test(name)) return 'Permit';
-  return 'Unavailable';
 }
 
 /** Confirms a PEM is a private key this process can read. Used by the TLS client identity check. */

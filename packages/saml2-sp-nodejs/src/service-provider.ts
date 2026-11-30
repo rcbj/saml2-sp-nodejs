@@ -21,7 +21,7 @@ import { SamlError } from './errors.ts';
 import { send, type BackChannelOptions } from './http.ts';
 import { readIdpMetadata, writeSpMetadata, type IdpMetadata } from './metadata.ts';
 import { MemoryReplayCache, type ReplayCache } from './replay.ts';
-import { buildPep, deny, engineAccess, engineSubject, subjectOf, unavailable, type AccessDecision, type AccessRequest, type PepEngine, type PepHandle } from './pep/saml-pep.ts';
+import { buildPep, deny, engineAccess, engineSubject, loadDecision, subjectOf, unavailable, type AccessRequest, type Decision, type PepEngine, type PepHandle } from './pep/saml-pep.ts';
 import { validateResponse, type SamlLogin } from './response.ts';
 import { signEnveloped } from './signature.ts';
 import { BINDING, NS, escapeXml, newId, parseXml } from './xml.ts';
@@ -139,8 +139,11 @@ export class ServiceProvider {
    * Decides one access for a validated sign-in. With no `pep` section the answer is Unavailable:
    * nothing here permits by default. Resolves, because the engine's decision is asynchronous.
    */
-  async decide(login: SamlLogin, access: AccessRequest): Promise<AccessDecision> {
-    if (!this.#pep || !this.#engine) return unavailable('no pep section is configured');
+  async decide(login: SamlLogin, access: AccessRequest): Promise<Decision> {
+    if (!this.#pep || !this.#engine) {
+      await loadDecision();
+      return unavailable('no pep section is configured');
+    }
     return this.#pep.decide(engineSubject(this.#engine, subjectOf(login)), engineAccess(this.#engine, access));
   }
 
@@ -148,8 +151,11 @@ export class ServiceProvider {
    * {@link decide} for the local session `localId` in `sessions` (the receiver's index). A session
    * that ended, or was never tracked, is denied without asking the engine.
    */
-  async decideSession(sessions: { contains(localId: string): boolean } | undefined, localId: string | undefined, login: SamlLogin, access: AccessRequest): Promise<AccessDecision> {
-    if (!sessions || localId == null || !sessions.contains(localId)) return deny('no signed-in session');
+  async decideSession(sessions: { contains(localId: string): boolean } | undefined, localId: string | undefined, login: SamlLogin, access: AccessRequest): Promise<Decision> {
+    if (!sessions || localId == null || !sessions.contains(localId)) {
+      await loadDecision();
+      return deny('no signed-in session');
+    }
     return this.decide(login, access);
   }
 

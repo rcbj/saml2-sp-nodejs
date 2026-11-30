@@ -52,11 +52,19 @@
   },
   "dependencies": {
     "@xmldom/xmldom": "^0.9.12",
-    "iya-pep": "github:rcbj/iya-pep-nodejs#develop",
     "xml-crypto": "^6.4.0"
+  },
+  "peerDependencies": {
+    "iya-pep": "github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34"
+  },
+  "peerDependenciesMeta": {
+    "iya-pep": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
+    "iya-pep": "github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34",
     "typescript": "7.0.2"
   },
   "author": "Iya CyberSecurity Solutions, LLC",

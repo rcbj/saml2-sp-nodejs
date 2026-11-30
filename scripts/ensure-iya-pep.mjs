@@ -2,9 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 //
-// `iya-pep` is a git dependency. npm installs a GitHub commit as a tarball and
-// packs the `files` list. The package builds `dist` in `prepack`, and npm runs
-// `prepare` for a git dependency, not `prepack`. There is no `prepare`, so the
+// `iya-pep` is an optional peer dependency, pinned to a git commit. npm installs
+// a GitHub commit as a tarball and runs its `prepare`, which builds `dist`; a
+// plain `npm ci` (CI, and a developer's checkout) needs nothing more. The demo
+// image installs with `--ignore-scripts`, which skips `prepare`, so there the
 // installed package has no `dist` and `import('iya-pep')` cannot load it.
 // This builds the commit the lockfile resolved and copies `dist` into
 // `node_modules/iya-pep`. It does not vendor the engine into this repository.
