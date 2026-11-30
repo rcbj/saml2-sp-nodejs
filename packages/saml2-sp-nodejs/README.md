@@ -141,6 +141,24 @@ await signals.untrack(session.id);
 - **Several processes.** The default `MemorySessionIndex` is one process's memory. Give every process the same `sessionIndex` (a table, Redis), and run the receiver in one of them, so an event ends sessions wherever they were created.
 - **Authentication.** Use `tls.cert`/`tls.key` (mutual TLS), or `headers()` to supply an `authorization` header for a transmitter that wants a token.
 
+## Concurrency: what may be shared
+
+A web application serves many people at once. On Node that means many requests interleaving at every `await` on one thread (and, with `worker_threads` or a cluster, several of those). This is the contract:
+
+| Object | Share it? |
+|---|---|
+| `ServiceProvider` | **Yes: one per application**, built once before the server listens, used by every request. Its configuration is fixed when it is built; a metadata refresh replaces the identity provider's description in one assignment. |
+| `MemoryReplayCache` (the default) | Yes. `checkAndRecord` runs with no `await` inside, so two callbacks with one assertion can never both be accepted. It is one process's memory: with several processes, give every one the same `ReplayCache`, whose `checkAndRecord` must be atomic (an `INSERT` on a unique key, Redis `SET NX`). |
+| `request.id` from `login()` | **No: per browser.** Keep it with that browser (a sealed cookie, a session row), never in a process-wide variable, and pass it back as `requestId` at the ACS. The library checks the Response answers one of them; mark each one answered once, so a second Response to the same request is refused. |
+| `SamlLogin` | No: one person's sign-in. It belongs in that person's session. |
+| `MemorySessionIndex` | Yes, within one process. Concurrent `add`, `remove`, `take` and lookups are safe; several processes need one shared `SessionIndex`. |
+| `SignalsReceiver` | Yes: **one per application**, in one process. `start()` is re-entrant (concurrent calls share one start, and a running receiver is not started twice). `stop()` ends the poll loop even while a poll is in flight, and wins over a `start()` still in progress. `pollOnce()` joins a poll in flight. `track()` and `untrack()` may run concurrently: Remove Subject asks the session index again when it is sent, so a sign-out racing a new sign-in of the same person never unsubscribes someone who is still signed in. Its coordination is per process; run it in one process and give every process the same `sessionIndex`. |
+| `sp.pep()` (the embedded PEP) | Yes: `decide` is safe from concurrent requests, each with its own subject. |
+
+None of these objects may be passed between `worker_threads`: build one in each worker that needs it.
+
+The test suite holds this: `test/concurrency.test.ts` (many sign-ins at once, one Response accepted once, the stores under concurrent use, the receiver's start, stop and subjects), and the demo's `demo/test/concurrency.test.ts` (many browsers at once through the demo).
+
 ## Errors
 
 Every failure is a `SamlError` with a `code`: `config`, `metadata`, `binding`, `xml`, `signature`, `status`, `validation`, `replay`, `artifact`, `decryption` or `ssf` (the Shared Signals transmitter or stream). A `status` error carries the identity provider's `status` (`code`, `subCode`, `message`). Log the message; tell the person only that sign-in failed.
