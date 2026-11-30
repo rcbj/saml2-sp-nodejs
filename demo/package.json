@@ -8,7 +8,7 @@
     "start": "node server.ts"
   },
   "dependencies": {
-    "iya-pep": "github:rcbj/iya-pep-nodejs#2e9d7a4113a9895b9476bf3643fb33c7835f803e",
+    "iya-pep": "github:rcbj/iya-pep-nodejs#817bb22245d48e54718dde4bf91ff1cc85d92ac3",
     "saml2-sp-nodejs": "*"
   },
   "license": "MIT"
