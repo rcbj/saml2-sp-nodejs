@@ -48,6 +48,10 @@ export interface AssertionOptions {
   nameId?: string;
   /** Extra AttributeStatement content (e.g. an EncryptedAttribute). */
   extraAttributes?: string;
+  /** The mail attribute's value. Default alice@example.com. */
+  mail?: string;
+  /** The AuthnStatement's SessionIndex. Default _session1. */
+  sessionIndex?: string;
 }
 
 export function assertionXml(o: AssertionOptions = {}): { xml: string; id: string } {
@@ -58,8 +62,8 @@ export function assertionXml(o: AssertionOptions = {}): { xml: string; id: strin
     + `<saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:2.0:nameid-format:persistent">${o.nameId ?? 'alice-1234'}</saml:NameID>`
     + `<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData Recipient="${o.recipient ?? ACS}" NotOnOrAfter="${iso(o.notOnOrAfterMs ?? 300_000)}"${irt}/></saml:SubjectConfirmation></saml:Subject>`
     + `<saml:Conditions NotBefore="${iso(-5000)}" NotOnOrAfter="${iso(o.notOnOrAfterMs ?? 300_000)}"><saml:AudienceRestriction><saml:Audience>${o.audience ?? SP_ENTITY}</saml:Audience></saml:AudienceRestriction></saml:Conditions>`
-    + `<saml:AuthnStatement AuthnInstant="${iso(-1000)}" SessionIndex="_session1"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>`
-    + `<saml:AttributeStatement><saml:Attribute Name="urn:oid:0.9.2342.19200300.100.1.3" FriendlyName="mail"><saml:AttributeValue>alice@example.com</saml:AttributeValue></saml:Attribute>`
+    + `<saml:AuthnStatement AuthnInstant="${iso(-1000)}" SessionIndex="${o.sessionIndex ?? '_session1'}"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>`
+    + `<saml:AttributeStatement><saml:Attribute Name="urn:oid:0.9.2342.19200300.100.1.3" FriendlyName="mail"><saml:AttributeValue>${o.mail ?? 'alice@example.com'}</saml:AttributeValue></saml:Attribute>`
     + `<saml:Attribute Name="groups"><saml:AttributeValue>staff</saml:AttributeValue><saml:AttributeValue>admins</saml:AttributeValue></saml:Attribute>${o.extraAttributes ?? ''}</saml:AttributeStatement>`
     + '</saml:Assertion>';
   return { xml, id: aid };

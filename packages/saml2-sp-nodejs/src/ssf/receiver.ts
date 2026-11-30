@@ -137,6 +137,10 @@ export class SignalsReceiver {
   #keysAt = 0;
   #timer: NodeJS.Timeout | undefined;
   #running = false;
+  /** Bumped by every start and stop: a loop or a start from an earlier generation stands down. */
+  #generation = 0;
+  #starting: Promise<void> | undefined;
+  #pepArmed = false;
   #ack: string[] = [];
   #errs: Record<string, { err: string; description: string }> = {};
   readonly #handlers = new Map<string, Array<(e: SignalEvent) => void | Promise<void>>>();
@@ -303,31 +307,56 @@ export class SignalsReceiver {
     return found;
   }
 
-  /** Finds the transmitter and the stream, then polls until stop(). */
-  async start(): Promise<void> {
-    if (this.#running) return;
+  /**
+   * Finds the transmitter and the stream, then polls until stop(). Re-entrant: a call while a start is
+   * in progress joins it, and a call while running does nothing, so concurrent callers never start two
+   * poll loops. A stop() while a start is in progress wins: the start finishes without polling.
+   */
+  start(): Promise<void> {
+    if (this.#running) return Promise.resolve();
+    if (!this.#starting) {
+      const starting: Promise<void> = this.#start().finally(() => {
+        if (this.#starting === starting) this.#starting = undefined;
+      });
+      this.#starting = starting;
+    }
+    return this.#starting;
+  }
+
+  async #start(): Promise<void> {
+    const generation = ++this.#generation;
     this.#armPep();
-    this.#config = await this.#discover();
+    const config = await this.#discover();
+    if (generation !== this.#generation) return;
+    this.#config = config;
     await this.#jwks(true);
-    this.#stream = await this.#ensureStream();
+    const stream = await this.#ensureStream();
+    if (generation !== this.#generation) return;
+    this.#stream = stream;
     this.#reportStreamAtStart();
     if (!this.#stream.delivery?.endpoint_url) throw new SamlError('ssf', 'the stream has no poll endpoint_url');
     this.#running = true;
     this.#queueApplicationSubject();
     this.#o.log.info(`ssf: polling stream ${this.#stream.stream_id} at ${this.#stream.delivery.endpoint_url}, delivering ${(this.#stream.events_delivered ?? []).length} event type(s)`);
-    void this.#loop();
+    void this.#loop(generation);
   }
 
-  /** Stops polling. Acknowledgements not yet sent are sent by the next start's first poll. */
+  /**
+   * Stops polling. Acknowledgements not yet sent are sent by the next start's first poll. A poll in
+   * flight finishes, but its loop does not schedule another: each loop belongs to one start, and a
+   * stop() ends that start's loop even when start() is called again before the poll lands.
+   */
   stop(): void {
+    this.#generation++;
+    this.#starting = undefined;
     this.#running = false;
     if (this.#timer) clearTimeout(this.#timer);
     this.#timer = undefined;
     if (this.#pep) this.#setPepStream('down');
   }
 
-  async #loop(): Promise<void> {
-    if (!this.#running) return;
+  async #loop(generation: number): Promise<void> {
+    if (!this.#running || generation !== this.#generation) return;
     let delay = this.#o.pollIntervalMs;
     try {
       const more = await this.pollOnce();
@@ -336,7 +365,7 @@ export class SignalsReceiver {
       this.#o.log.warn(`ssf: poll failed: ${(err as Error).message}`);
       delay = Math.min(this.#o.pollIntervalMs * 4, 60_000);
     }
-    if (this.#running) this.#timer = setTimeout(() => void this.#loop(), delay);
+    if (this.#running && generation === this.#generation) this.#timer = setTimeout(() => void this.#loop(generation), delay);
   }
 
   #inflight: Promise<boolean> | undefined;
@@ -474,7 +503,8 @@ export class SignalsReceiver {
   }
 
   #armPep(): void {
-    if (!this.#pep) return;
+    // Once per receiver: a stop() and start() again must not add a second policy-event handler.
+    if (!this.#pep || this.#pepArmed) return;
     const tlsKey = this.#o.tls?.key;
     const thumbprint = this.#pep.keyThumbprint();
     if (tlsKey && sameThumbprint(tlsKey, thumbprint)) {
@@ -486,6 +516,7 @@ export class SignalsReceiver {
     }
     if (!this.#eventsRequested.includes(POLICIES_CHANGED_EVENT)) this.#eventsRequested.push(POLICIES_CHANGED_EVENT);
     const bound = this.#pep;
+    this.#pepArmed = true;
     this.on(POLICIES_CHANGED_EVENT, (event) => {
       try {
         const result = bound.onPolicyEvent(event.payload ?? {});
@@ -547,6 +578,17 @@ export class SignalsReceiver {
     }
   }
 
+  async #stillHeld(call: SubjectCall): Promise<boolean> {
+    if (call.format === 'opaque') return false;
+    try {
+      const held = call.format === 'email' ? await this.#index.byEmail(call.value) : await this.#index.byPerson(call.value);
+      return held.length > 0;
+    } catch (err) {
+      this.#o.log.warn(`ssf: the session index could not be asked before Remove Subject: ${(err as Error).message}`);
+      return false;
+    }
+  }
+
   #queueSubject(call: SubjectCall): void {
     if (this.#subjectCalls.length >= MAX_SUBJECT_CALLS) {
       this.#subjectCalls.shift();
@@ -573,6 +615,10 @@ export class SignalsReceiver {
         subject.iss = issuer;
         subject.sub = call.value;
       }
+      // A Remove decided while another sign-in of the same person was still being tracked is stale by
+      // now: the index is asked again, here, where the calls go out one at a time in the order they were
+      // queued. Without this an Add for a new session could be followed by a Remove for an old one.
+      if (!call.add && await this.#stillHeld(call)) continue;
       const body: Record<string, unknown> = { stream_id: streamId, subject };
       if (call.add) body.verified = true;
       let unexpected = true;

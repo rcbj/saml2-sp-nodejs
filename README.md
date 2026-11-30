@@ -47,6 +47,10 @@ Branch from `develop`. See [Development and releases](docs/development.md).
 
 The container unit suite is `docker build --target test .`. That stage is not the demo image, so `docker build .` does not run it. Push and pull-request CI stays [`.github/workflows/tests.yml`](.github/workflows/tests.yml).
 
+### Concurrency
+
+The library's objects that may be shared across concurrent requests, and those that are per browser, are listed in the package README's [Concurrency: what may be shared](packages/saml2-sp-nodejs/README.md#concurrency-what-may-be-shared). `npm test` runs the concurrency suites: `packages/saml2-sp-nodejs/test/concurrency.test.ts` and `demo/test/concurrency.test.ts`, which starts the demo and signs a dozen browsers in at once.
+
 ## The iya-sts trust chain (`idpCa`)
 
 `idpCa` in `demo/saml.json` names the iya-sts TLS listener CA trust chain the library trusts when it reads the identity provider's metadata over HTTPS, resolves an artifact, and calls the Shared Signals transmitter. The default is `generated/idp-ca.pem`, relative to `demo/`. The value may also be the PEM itself. The library trusts every certificate in it, in addition to Node's own store, and still checks the host name against the listener certificate's subjectAltName.
@@ -63,7 +67,7 @@ The mechanism is `COPY demo demo` plus `.dockerignore`'s `demo/generated/*` and 
 
 [`scripts/live_iya_sts.py`](scripts/live_iya_sts.py) uses the host's Python and Docker. It starts a fresh iya-sts in memory mode unless `IYA_STS_URL` is already set, (`IYA_STS_IMAGE` names an iya-sts image to start instead of building `main`). It copies this checkout to a scratch build context, builds the demo image there and runs the install script `node scripts/configure-iya-sts.ts` inside it. That run mounts `demo/generated` and the configuration file, so a written `ssf` client path or `pep` section is in the context before the image is built again. The second build checks the image carries the chain and nothing else from `demo/generated`. The demo then starts with the key, the certificate and the IdP metadata mounted, one file each, and, when the install script wrote them, `generated/ssf-client.key`, `generated/ssf-client.crt` and `generated/pep-key.pem` the same way. None of those keys is in the image. It never rewrites `idpCa` or fetches the CA for the demo. `LIVE_STS_PORT` (default 18554) and `LIVE_DEMO_PORT` (default 18654) choose the ports. It signs in, and requires `GET /live-status` to show a credential-change while signed in and then a session-revoked with `signedIn` false. `--pep` (or `LIVE_PEP=1`) also checks both protected pages in `central` and, after a restart on `demo/saml.pep-local.json`, in `local`, including a policy change that arrives on the event. Do not run node or npm on the host for that registration. It never binds host port 3000, 8081, or 18481 to 18495. Assertion encryption is left as `demo/saml.json` has it.
 
-`GET /live-status` is JSON: `signedIn` (true when any local account session exists), `subject` (the username, else the NameID), `receiver`, and `events` of `type` and `jti` only. A `pep` section adds `pep`, the PEP's status. No tokens. If the assertion `SessionIndex` is not the CAEP session id, the event handler ends this demo's one session and says so.
+`GET /live-status` is JSON: `signedIn` (true when an account is signed in to the asking browser), `subject` (that account's username, else the NameID), `receiver`, and `events` of `type` and `jti` only (the last 50). A `pep` section adds `pep`, the PEP's status. No tokens. If the assertion `SessionIndex` is not the CAEP session id, the event handler ends the sessions of the person the event names (by subject, else email) and says so; it never ends anyone else's.
 
 [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml) runs `docker build --target test .` and then `python3 scripts/live_iya_sts.py` at 06:11 UTC, and on `workflow_dispatch`.
 

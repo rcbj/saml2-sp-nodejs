@@ -35,7 +35,10 @@ FROM build AS test
 RUN apk add --no-cache openssl
 COPY packages/saml2-sp-nodejs/test packages/saml2-sp-nodejs/test
 COPY packages/saml2-sp-nodejs/tsconfig.check.json packages/saml2-sp-nodejs/
-COPY demo/saml.json demo/
+COPY demo/saml.json demo/server.ts demo/
+# demo/test runs the demo as a process of its own and signs many browsers in at once.
+COPY demo/public demo/public
+COPY demo/test demo/test
 COPY scripts scripts
 COPY VERSION VERSION
 RUN npm test
@@ -61,7 +64,8 @@ COPY scripts/redirects.mjs scripts/trust-chain.mjs scripts/configure-iya-sts.ts 
 # the build in both builders. It comes last, so a new chain rebuilds nothing else.
 COPY demo demo
 # The install script, run in this image, opens the realm-issued SSF client key and makes the PEP key.
-RUN apk add --no-cache openssl
+# demo/test is the test stage's, not the demo's.
+RUN apk add --no-cache openssl && rm -rf demo/test
 USER node
 EXPOSE 3000
 # PORT defaults to 3000 so a run that does not set it (the CI demo job) is still healthy.
