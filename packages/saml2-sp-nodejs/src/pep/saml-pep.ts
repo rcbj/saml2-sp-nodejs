@@ -5,17 +5,41 @@
 // fills the `pep` section's defaults, refuses a key this library already uses, and turns a validated
 // sign-in into the PEP's subject. `iya-pep` is an optional peer dependency: it is imported only when
 // a PEP is built, so a configuration with no `pep` section never needs it, and a `pep` section
-// without it is refused at load. Only its types are imported statically, and they are erased.
+// without it is refused at load. Nothing is imported from it statically, not even a type.
 
 import { createHash, createPrivateKey, createPublicKey } from 'node:crypto';
 import { isAbsolute, resolve } from 'node:path';
 import { SamlError } from '../errors.ts';
 import type { SamlLogin } from '../response.ts';
 import { usernameOf } from '../response.ts';
-import type { Decision } from 'iya-pep';
 
-/** The package's decision, re-exported: every library returns this one shape, as in Rust. */
-export type { Decision, Obligation } from 'iya-pep';
+/** JSON, as iya-pep's `Json`. */
+export type PepJson = null | boolean | number | string | PepJson[] | { [key: string]: PepJson };
+
+/** An obligation or advice: iya-pep's `Obligation`. */
+export interface Obligation {
+  id: string;
+  /** The Obligations Profile type, or `custom`; for an XACML advice, its id. */
+  kind: string;
+  properties: { [key: string]: PepJson };
+}
+
+/**
+ * The decision: the type of iya-pep's `Decision`, and every decision this library returns is an
+ * instance of that class (or, with the package not installed, an object of the same shape). It is
+ * declared here rather than re-exported with `export type ... from 'iya-pep'` so that this
+ * library's declarations type-check in a project that has not installed the optional package;
+ * `test/decision-shape.check.ts` holds it to the package's, member for member, in `npm test`.
+ * `kind`, `why`, `obligations` and `advice` are properties; `httpStatus()` is 200 only for a Permit.
+ */
+export interface Decision {
+  readonly kind: 'Permit' | 'Deny' | 'Unavailable';
+  readonly obligations: Obligation[];
+  readonly advice: Obligation[];
+  readonly why: string;
+  isPermit(): boolean;
+  httpStatus(): number;
+}
 
 /** The event a receiver asks for when the PEP wants policy events. */
 export const POLICIES_CHANGED_EVENT = 'urn:iya:sts:secevent:event-type:pep-policies-changed';
@@ -65,7 +89,7 @@ function own(kind: 'Deny' | 'Unavailable', why: string): Decision {
     advice: [],
     isPermit: () => false,
     httpStatus: () => 403,
-  }) as unknown as Decision;
+  });
 }
 
 /** A Deny that did not ask the engine: no session, or one that has ended. */

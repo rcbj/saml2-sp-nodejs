@@ -21,8 +21,8 @@ COPY demo/package.json demo/
 RUN npm ci --workspaces --include-workspace-root --ignore-scripts
 # iya-pep (an optional peer dependency, pinned to a commit; the demo depends on it): --ignore-scripts
 # skips its `prepare`, so it has no dist (ensure-iya-pep.mjs says why). This builds the commit the
-# lockfile names, before the library's build, which reads its types. The demo stage copies dist
-# alone; no other package's install scripts run. The test stage inherits it.
+# lockfile names. The demo stage copies dist alone; no other package's install scripts run. The test
+# stage inherits it: npm test holds the library's Decision to the package's types.
 COPY scripts/ensure-iya-pep.mjs scripts/
 RUN node scripts/ensure-iya-pep.mjs && test -f node_modules/iya-pep/dist/index.js
 COPY packages/saml2-sp-nodejs/tsconfig.json packages/saml2-sp-nodejs/
@@ -34,6 +34,7 @@ FROM build AS test
 # scripts/trust-chain.test.ts makes a four-certificate chain with openssl.
 RUN apk add --no-cache openssl
 COPY packages/saml2-sp-nodejs/test packages/saml2-sp-nodejs/test
+COPY packages/saml2-sp-nodejs/tsconfig.check.json packages/saml2-sp-nodejs/
 COPY demo/saml.json demo/
 COPY scripts scripts
 COPY VERSION VERSION

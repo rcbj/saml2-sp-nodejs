@@ -37,5 +37,5 @@ export {
   POLICIES_CHANGED_EVENT, AMR_ATTRIBUTES, IYA_PEP_SPEC, NOT_INSTALLED as PEP_NOT_INSTALLED, deny, unavailable, expandPlaceholder, pepSection, subjectOf as pepSubjectOf,
   wantsEvents, statusMap, jwkThumbprint, pemThumbprint, sameThumbprint, buildPep, engineSubject, engineAccess,
 } from './pep/saml-pep.ts';
-export type { AccessRequest, AccessDecision, Decision, Obligation, PepSubject, PepHandle, PepEngine, BuiltPep } from './pep/saml-pep.ts';
+export type { AccessRequest, AccessDecision, Decision, Obligation, PepJson, PepSubject, PepHandle, PepEngine, BuiltPep } from './pep/saml-pep.ts';
 export type { SubjectRef } from './ssf/events.ts';

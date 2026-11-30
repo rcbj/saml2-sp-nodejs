@@ -74,7 +74,7 @@ npm install github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34
 
 The commit builds its `dist` in `prepare`. An install with `--ignore-scripts` skips that, so build it as the demo image does (`scripts/ensure-iya-pep.mjs`). The exported `IYA_PEP_SPEC` is the spec this release pins.
 
-Without the package the library builds and works: it loads `iya-pep` with `import('iya-pep')` only inside `buildPep`, when a `pep` section is present, and imports nothing else from it but types. A `pep` section without the package is refused: `ServiceProvider.create` and `fromFile` fail with a `config` error, `pep is configured, and the iya-pep package is not installed; install it to enable the embedded PEP: npm install github:rcbj/iya-pep-nodejs#…` (exported as `PEP_NOT_INSTALLED`). This library does not vendor the engine. A section that names no `mode` is `local`.
+Without the package the library builds and works: it loads `iya-pep` with `import('iya-pep')` only inside `buildPep`, when a `pep` section is present, and imports nothing from it statically, not even a type. A `pep` section without the package is refused: `ServiceProvider.create` and `fromFile` fail with a `config` error, `pep is configured, and the iya-pep package is not installed; install it to enable the embedded PEP: npm install github:rcbj/iya-pep-nodejs#…` (exported as `PEP_NOT_INSTALLED`). This library does not vendor the engine. A section that names no `mode` is `local`.
 
 The demo depends on the same commit, so its image has the PEP.
 
@@ -132,7 +132,7 @@ if (decision.isPermit()) {
 // Without a receiver: await sp.decide(login, access)
 ```
 
-The decision is `iya-pep`'s `Decision`, which this library re-exports as a type (`Decision`, with `Obligation`; `AccessDecision` is the same type under this library's earlier name), as every Rust library re-exports `iya_pep::Decision`. `kind` (`Permit`, `Deny` or `Unavailable`), `why`, `obligations` and `advice` are properties; `isPermit()` and `httpStatus()` are methods. A decision this library makes without asking the engine (no `pep` section, or a session that ended) is the same class, or, when the package is not installed, an object of the same shape.
+The decision is `iya-pep`'s `Decision`, as every Rust library re-exports `iya_pep::Decision`. This library exports its type as `Decision` (with `Obligation`; `AccessDecision` is the same type under this library's earlier name). The type is declared here, member for member the package's (`npm test` fails if they differ), so that your project type-checks without the optional package installed. `kind` (`Permit`, `Deny` or `Unavailable`), `why`, `obligations` and `advice` are properties; `isPermit()` and `httpStatus()` are methods. A decision this library makes without asking the engine (no `pep` section, or a session that ended) is the same class, or, when the package is not installed, an object of the same shape.
 
 `httpStatus()` is the rule rather than a convention. The demo's two protected pages take their status from it.
 
