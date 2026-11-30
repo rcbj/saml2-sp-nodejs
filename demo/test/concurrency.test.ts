@@ -7,7 +7,9 @@
 //
 //   multiple users     N browsers sign N people in at once; each sees itself, none can open another's
 //                      account; one browser signing out leaves the others signed in
-//   one browser        two tabs adding two people, finishing at once or one after the other, keep all
+//   one browser        two tabs adding two people, finishing at once or one after the other, keep all;
+//                      a new browser finishing two first sign-ins at once keeps one, nothing of the other
+//   across browsers    nothing joins or drops another browser's sign-in, planted set ids included
 //   one-time values    one AuthnRequest answered by N Responses at once: exactly one sign-in
 //   protected pages    decide for the account in the URL, never the browser's first account
 //   SSF                session-revoked for A ends A's sessions only, also when no SessionIndex matches
@@ -21,7 +23,7 @@ import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
-import { idpMetadata, responseXml, signedAssertion } from '../../packages/saml2-sp-nodejs/test/stub-idp.ts';
+import { idpMetadata, redirectResponseQuery, responseXml, signedAssertion } from '../../packages/saml2-sp-nodejs/test/stub-idp.ts';
 import { queueSet, startTransmitter, type Transmitter } from '../../packages/saml2-sp-nodejs/test/stub-transmitter.ts';
 
 const N = 12;
@@ -48,25 +50,53 @@ let DEMO = '';
 let ENTITY = '';
 let ACS_URL = '';
 
+interface Cookie {
+  value: string;
+  path: string;
+  sameSite: string;
+}
+
+/**
+ * A cookie jar that sends a cookie only under its Path, as a browser does, and on a cross-site POST (the
+ * identity provider's HTTP-POST binding) only a SameSite=None one.
+ */
 class Browser {
-  jar = new Map<string, string>();
-  cookieHeader(): string {
-    return [...this.jar].map(([k, v]) => `${k}=${v}`).join('; ');
+  jar = new Map<string, Cookie>();
+  cookieHeader(path = '/', crossSitePost = false): string {
+    const at = path.split('?')[0]!;
+    return [...this.jar]
+      .filter(([, c]) => c.path === '/' || at === c.path || at.startsWith(`${c.path}/`))
+      .filter(([, c]) => !crossSitePost || c.sameSite === 'none')
+      .map(([k, c]) => `${k}=${c.value}`).join('; ');
+  }
+  set(name: string, value: string): void {
+    this.jar.set(name, { value, path: '/', sameSite: 'lax' });
+  }
+  value(name: string): string | undefined {
+    return this.jar.get(name)?.value;
   }
   take(res: Response): void {
     for (const line of res.headers.getSetCookie()) {
-      const [pair] = line.split(';');
+      const [pair, ...attributes] = line.split(';').map((x) => x.trim());
       const eq = pair!.indexOf('=');
       const k = pair!.slice(0, eq).trim();
       const v = pair!.slice(eq + 1).trim();
+      const attr = (name: string) => attributes.find((a) => a.toLowerCase().startsWith(`${name}=`))?.slice(name.length + 1);
       if (/Max-Age=0/i.test(line) || v === '') this.jar.delete(k);
-      else this.jar.set(k, v);
+      else this.jar.set(k, { value: v, path: attr('path') || '/', sameSite: (attr('samesite') || 'lax').toLowerCase() });
     }
   }
+  copy(): Browser {
+    const b = new Browser();
+    b.jar = new Map(this.jar);
+    return b;
+  }
+  /** A request from this browser; a POST to the ACS is the identity provider's cross-site POST. */
   async get(path: string, init: { method?: string; keep?: boolean; body?: string } = {}): Promise<Response> {
+    const crossSite = (init.method ?? 'GET') === 'POST' && path.startsWith('/saml/acs');
     const res = await fetch(DEMO + path, {
       method: init.method ?? 'GET', redirect: 'manual',
-      headers: { cookie: this.cookieHeader(), ...(init.body ? { 'content-type': 'application/x-www-form-urlencoded' } : {}) },
+      headers: { cookie: this.cookieHeader(path, crossSite), ...(init.body ? { 'content-type': 'application/x-www-form-urlencoded' } : {}) },
       ...(init.body ? { body: init.body } : {}),
     });
     if (init.keep !== false) this.take(res);
@@ -104,6 +134,15 @@ async function signIn(b: Browser, person: string, add = false, sessionIndex?: st
   return { status: res.status, account: accountIn(res) };
 }
 
+/** Posts each Response to the ACS at once, with the cookies the browser holds now, as a cross-site POST. */
+function postTogether(b: Browser, answers: Array<[string, string]>): Promise<Response[]> {
+  const cookie = b.cookieHeader('/saml/acs', true);
+  return Promise.all(answers.map(([who, id]) => fetch(`${DEMO}/saml/acs`, {
+    method: 'POST', redirect: 'manual', body: acsBody(who, id),
+    headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' },
+  })));
+}
+
 const status = async (b: Browser) => (await (await b.get('/live-status')).json()) as { signedIn: boolean; subject: string | null; events: unknown[] };
 const canOpen = async (b: Browser, account: string) => (await b.get(`/u/${account}/`, { keep: false })).status === 200;
 
@@ -121,6 +160,8 @@ describe('concurrency: the demo', () => {
   let transmitter: Transmitter;
   let dir: string;
   let log = '';
+  /** How many Add Subject calls the transmitter received that name this person. */
+  const subjectsNaming = (who: string) => transmitter.subjects.filter((s) => s.add && JSON.stringify(s.subject).includes(who)).length;
 
   before(async () => {
     transmitter = await startTransmitter();
@@ -177,26 +218,97 @@ describe('concurrency: the demo', () => {
   });
 
   it('concurrency: two tabs adding two people at once keep all three, whichever response lands last', async () => {
-    for (let round = 0; round < 3; round++) {
+    for (let round = 0; round < 4; round++) {
       const b = new Browser();
       const alice = await signIn(b, `alice${round}`);
       const id1 = await startLogin(b, true);
       const id2 = await startLogin(b, true); // the pending cookie now holds both requests
-      const cookie = b.cookieHeader();
-      const [r1, r2] = await Promise.all([[`bob${round}`, id1], [`carol${round}`, id2]].map(([who, id]) => fetch(`${DEMO}/saml/acs`, {
-        method: 'POST', redirect: 'manual', body: acsBody(who!, id!),
-        headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' },
-      })));
+      const [r1, r2] = await postTogether(b, [[`bob${round}`, id1], [`carol${round}`, id2]]);
       assert.equal(r1!.status, 303);
       assert.equal(r2!.status, 303);
       const accounts = [alice.account, accountIn(r1!), accountIn(r2!)];
       for (const [label, order] of [['bob last', [r2, r1]], ['carol last', [r1, r2]]] as const) {
-        const view = new Browser();
-        view.jar = new Map(b.jar);
+        const view = b.copy();
         for (const res of order) view.take(res!);
         for (const account of accounts) assert.equal(await canOpen(view, account), true, `round ${round}, ${label}: ${account} still open`);
       }
     }
+  });
+
+  it('concurrency: a new browser finishing two first sign-ins at once keeps one, and nothing of the other', async () => {
+    for (let round = 0; round < 4; round++) {
+      const b = new Browser();
+      const id1 = await startLogin(b);
+      const id2 = await startLogin(b);
+      const who = [`dora${round}`, `ed${round}`];
+      const responses = await postTogether(b, [[who[0]!, id1], [who[1]!, id2]]);
+      for (const r of responses) assert.equal(r.status, 303);
+      const placed = responses.map((r) => r.headers.get('location') ?? '');
+      const kept = placed.findIndex((l) => l.startsWith('/u/'));
+      assert.ok(kept >= 0, `round ${round}: one sign-in is placed: ${placed.join(', ')}`);
+      assert.equal(placed[1 - kept], '/?again=1', `round ${round}: the other is told to sign in again`);
+      const account = accountIn(responses[kept]!);
+      for (const order of [[0, 1], [1, 0]]) {
+        const view = b.copy();
+        for (const i of order) view.take(responses[i]!);
+        assert.equal(await canOpen(view, account), true, `round ${round}: the kept account, whichever response came last`);
+        assert.equal((await status(view)).subject, who[kept], `round ${round}: only the kept person is signed in here`);
+        const page = await (await view.get(`/u/${account}/`, { keep: false })).text();
+        assert.match(page, new RegExp(`>${who[kept]}<`));
+        assert.doesNotMatch(page, new RegExp(`>${who[1 - kept]}<`), `round ${round}: the other person is not in the account list`);
+      }
+      await until(`${who[kept]} to be tracked`, async () => subjectsNaming(who[kept]!) > 0);
+      assert.equal(subjectsNaming(who[1 - kept]!), 0, `round ${round}: the other person was never tracked by the receiver`);
+      assert.match(log, new RegExp(`sign-in of ${who[1 - kept]} not kept`), `round ${round}: and no session was made for them`);
+    }
+  });
+
+  it('concurrency: nothing joins or drops a sign-in across browsers', async () => {
+    // Two new browsers finishing at the same moment are each placed, in a set of their own.
+    const a = new Browser();
+    const z = new Browser();
+    const ia = await startLogin(a);
+    const iz = await startLogin(z);
+    const [[ra], [rz]] = await Promise.all([postTogether(a, [['oscar', ia]]), postTogether(z, [['peggy', iz]])]);
+    a.take(ra!);
+    z.take(rz!);
+    assert.equal((await status(a)).subject, 'oscar');
+    assert.equal((await status(z)).subject, 'peggy');
+    assert.equal(await canOpen(a, accountIn(rz!)), false);
+    assert.equal(await canOpen(z, accountIn(ra!)), false);
+
+    // A set id planted before the sign-in: /login gives the set a fresh id, and the planted id reaches
+    // nothing, not even through a later sign-in of the browser that planted it.
+    const mallory = new Browser();
+    await signIn(mallory, 'mallory');
+    const planted = mallory.value('aset')!;
+    const victim = new Browser();
+    victim.set('aset', planted);
+    const signedIn = await signIn(victim, 'trent');
+    assert.equal(signedIn.status, 303);
+    assert.notEqual(victim.value('aset'), planted, 'the set has a new id');
+    assert.equal(await canOpen(victim, signedIn.account), true);
+    assert.equal(await canOpen(mallory, signedIn.account), false, 'the planted id does not reach the person who signed in');
+    const again = await signIn(mallory, 'mallory');
+    assert.equal(again.status, 303);
+    assert.equal(await canOpen(mallory, signedIn.account), false, 'nor does a sign-in carrying it');
+    assert.equal(await canOpen(victim, again.account), false, 'and the planter is not added to the victim\'s set');
+
+    // A set id planted between /login and the ACS, on a binding that brings the browser back with a GET
+    // (so the Lax cookie is sent): refused, not merged into it.
+    const other = new Browser();
+    const login = await other.get('/login?binding=redirect');
+    assert.equal(login.status, 302);
+    const id = requestIdOf(login.headers.get('location')!);
+    other.set('aset', mallory.value('aset')!);
+    const xml = responseXml({ inResponseTo: id, destination: ACS_URL, assertion: signedAssertion({ inResponseTo: id, nameId: 'victor', audience: ENTITY, recipient: ACS_URL, mail: 'victor@example.com', sessionIndex: 'idp-victor' }).xml });
+    const refused = await other.get(`/saml/acs?${redirectResponseQuery(xml, '/')}`);
+    assert.equal(refused.status, 400, await refused.text());
+    assert.equal((await status(mallory)).subject, 'mallory', 'the planted set is unchanged');
+    const page = await (await mallory.get(`/u/${again.account}/`, { keep: false })).text();
+    assert.match(page, />mallory</);
+    assert.doesNotMatch(page, />victor</);
+    assert.equal(subjectsNaming('victor'), 0, 'and the refused person has no session to track');
   });
 
   it('concurrency: two tabs adding two people, finishing one after the other, both sign in', async () => {
@@ -215,7 +327,7 @@ describe('concurrency: the demo', () => {
     for (let round = 0; round < 5; round++) {
       const b = new Browser();
       const id = await startLogin(b);
-      const cookie = b.cookieHeader();
+      const cookie = b.cookieHeader('/saml/acs', true);
       const answers = await Promise.all(Array.from({ length: N }, (_, i) => fetch(`${DEMO}/saml/acs`, {
         method: 'POST', redirect: 'manual', body: acsBody(`mallory${round}-${i}`, id),
         headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' },

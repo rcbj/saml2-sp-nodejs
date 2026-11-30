@@ -57,9 +57,26 @@
 // read-modify-write of the shared maps below happens without an `await` in the middle, so on Node's one
 // thread no other request can interleave with it.
 //
-// Two cookies. `saml_pending` holds the outstanding AuthnRequest ids, HMAC-signed, scoped to the ACS,
-// and SameSite=None: the identity provider's HTTP-POST binding brings the browser back with a CROSS-SITE
-// POST, on which a Lax cookie is not sent. `aset` is the account set, SameSite=Lax, set after the ACS.
+// ACCOUNT SETS AND SIGN-IN. /login gives the browser's live account set a fresh id before it sends the
+// browser away, so an `aset` value planted earlier no longer reaches the set the person signs in to, and
+// records that id in the sealed pending cookie beside the request id. The ACS merges into that recorded
+// set when it is live; it never renames it, so two tabs of one browser finishing at once both land in it,
+// and it clears only the request it answered. When the ACS request carries an `aset` (the Redirect and
+// Artifact bindings come back with a top-level GET, which sends a Lax cookie) and that set is live but is
+// not the recorded one, the sign-in is refused rather than merged into it or replacing it. No set id
+// ever leads to another one.
+//
+// A browser with no set yet that finishes two sign-ins at the same moment keeps one of them. The first
+// ACS call to place its person creates the set and claims the browser's other outstanding request ids;
+// a call whose pending cookie names a claimed id while that set is live is from the same browser, found
+// no set because the first response has not reached it yet, and creates no session: nothing is tracked,
+// and the tab is told to sign in again. The claim is by AuthnRequest id, which only that browser's sealed
+// cookie carries, so it can never place or drop a sign-in in another browser.
+//
+// Two cookies. `saml_pending` holds the outstanding AuthnRequest ids and the set they started from,
+// HMAC-signed, Path=/ (so /login keeps the ids of other tabs' outstanding requests), and SameSite=None:
+// the identity provider's HTTP-POST binding brings the browser back with a CROSS-SITE POST, on which a Lax
+// cookie is not sent. `aset` is the account set, SameSite=Lax.
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -152,16 +169,44 @@ const tracked = new MemorySessionIndex();
 const accountSets = new Map<string, string[]>();
 
 /**
- * A set replaced by a sign-in, for the OTHER sign-ins this browser had outstanding when it was replaced.
- * Two tabs that add a person at once both bring the same old set id back to the ACS; the first to finish
- * gives the set a new id, and the second must join THAT set rather than find nothing and start an empty one
- * (which lost the first person when its response was applied last). The alias is honoured only for the
- * request ids this browser's own sealed pending cookie listed, so a set id planted in a browser before a
- * sign-in still names nothing after it: whoever planted it does not hold those request ids.
+ * Request ids of a browser whose first account set an ACS call created, each with that set: the creating
+ * call's own id and every other id its pending cookie named. An ACS call with no live set whose pending
+ * cookie names one of these while that set is still live is a second sign-in from the same browser that
+ * finished at the same moment, and is not placed. Nothing here is ever used to reach a set. Capped by count.
  */
-const setAliases = new Map<string, { to: string; ids: Set<string>; until: number }>();
-const ALIAS_MS = 600_000;
-const MAX_ALIASES = 10_000;
+const claimedRequests = new Map<string, string>();
+
+function claim(ids: readonly string[], setId: string): void {
+  for (const id of ids) {
+    claimedRequests.delete(id);
+    claimedRequests.set(id, setId);
+  }
+  while (claimedRequests.size > MAX_SESSIONS) claimedRequests.delete(claimedRequests.keys().next().value!);
+}
+
+/** Whether another sign-in from this browser already created its first account set, still live. */
+function siblingPlaced(ids: readonly string[]): boolean {
+  return ids.some((id) => {
+    const setId = claimedRequests.get(id);
+    return setId !== undefined && accountSets.has(setId);
+  });
+}
+
+/** Moves a live account set to a fresh id; the old id stops working at once. */
+function renewSet(held: string): string {
+  const setId = randomBytes(32).toString('base64url');
+  const members = accountSets.get(held) ?? [];
+  accountSets.set(setId, members);
+  accountSets.delete(held);
+  for (const x of members) {
+    const s = sessions.get(x);
+    if (s) s.setId = setId;
+  }
+  return setId;
+}
+
+/** How long an answered AuthnRequest id is remembered: as long as its pending cookie could be replayed. */
+const ANSWERED_MS = 600_000;
 
 /**
  * The AuthnRequest ids already answered, each once. The pending cookie lives in the browser, so it cannot
@@ -179,36 +224,8 @@ function firstAnswer(requestId: string): boolean {
     for (const [k, v] of answeredRequests) if (v <= now) answeredRequests.delete(k);
     while (answeredRequests.size >= MAX_ANSWERED) answeredRequests.delete(answeredRequests.keys().next().value!);
   }
-  answeredRequests.set(requestId, now + ALIAS_MS);
+  answeredRequests.set(requestId, now + ANSWERED_MS);
   return true;
-}
-
-function alias(from: string, to: string, ids: string[]): void {
-  if (!ids.length) return;
-  const now = Date.now();
-  if (setAliases.size >= MAX_ALIASES) {
-    for (const [k, v] of setAliases) if (v.until <= now) setAliases.delete(k);
-    while (setAliases.size >= MAX_ALIASES) setAliases.delete(setAliases.keys().next().value!);
-  }
-  setAliases.set(from, { to, ids: new Set(ids), until: now + ALIAS_MS });
-}
-
-/**
- * The live set a sign-in answering `requestId` goes into: the one the browser named, or, when a sibling
- * sign-in has replaced it, the set that replaced it. `joined` says it was found through an alias.
- */
-function setForSignIn(named: string | undefined, requestId: string | undefined): { setId?: string; joined: boolean } {
-  if (!named) return { joined: false };
-  if (accountSets.has(named)) return { setId: named, joined: false };
-  let at = named;
-  const now = Date.now();
-  for (let hop = 0; hop < 8 && requestId; hop++) {
-    const a = setAliases.get(at);
-    if (!a || a.until <= now || !a.ids.has(requestId)) break;
-    if (accountSets.has(a.to)) return { setId: a.to, joined: true };
-    at = a.to;
-  }
-  return { joined: false };
 }
 
 /** Ends a local session wherever it was: the session, its place in its account set, its tabs. */
@@ -592,9 +609,10 @@ function readBody(req: IncomingMessage): Promise<string> {
 interface Pending {
   ids: string[];
   /**
-   * The browser's account set when the sign-in began. The ACS cannot read the `aset` cookie itself: the
-   * HTTP-POST binding brings the browser back with a CROSS-SITE POST, on which a SameSite=Lax cookie is not
-   * sent. This cookie is SameSite=None, scoped to the ACS, and sealed, so it carries the set across.
+   * The browser's account set, given a fresh id when the sign-in began (or made by an ACS call of this
+   * browser since). The ACS cannot always read the `aset` cookie itself: the HTTP-POST binding brings the
+   * browser back with a CROSS-SITE POST, on which a SameSite=Lax cookie is not sent. This cookie is
+   * SameSite=None and sealed, and the set was recorded beside this browser's own request ids.
    */
   set?: string;
 }
@@ -675,7 +693,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (url.pathname === '/' && method === 'GET') {
     const first = accountsOf(req)[0];
     if (first) {
-      res.writeHead(303, { location: `/u/${first.session.account}/${url.searchParams.get('gone') ? '?gone=1' : ''}`, 'cache-control': 'no-store' });
+      const carried = url.searchParams.get('gone') ? '?gone=1' : url.searchParams.get('again') ? '?again=1' : '';
+      res.writeHead(303, { location: `/u/${first.session.account}/${carried}`, 'cache-control': 'no-store' });
       res.end();
       return;
     }
@@ -694,7 +713,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     const notice = url.searchParams.get('verify') === 'sent'
       ? 'Verification event requested; it shows in the log within a few seconds.'
       : url.searchParams.get('verify') === 'failed' ? 'The identity provider refused the verification request; see the demo\'s log.' : undefined;
-    const gone = url.searchParams.get('gone') ? 'The account you opened is no longer signed in here.' : undefined;
+    const gone = url.searchParams.get('gone') ? 'The account you opened is no longer signed in here.'
+      : url.searchParams.get('again') ? 'Another sign-in in this browser finished at the same moment, and this one was not kept. Sign in again to add that person.' : undefined;
     return send(res, 200, home(session, sp, gone && !session ? gone : problem, tab, notice, accountsOf(req), gone), session ? {
       'content-security-policy': "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
     } : {});
@@ -724,7 +744,13 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     // Keep the last few outstanding ids, so two tabs signing in at once both succeed.
     const before = (unseal<Pending>(cookies(req).saml_pending)?.ids ?? []).filter((id) => !answeredRequests.has(id));
     const setNow = cookies(req).aset;
-    const pending = cookie('saml_pending', sealed({ ids: [request.id, ...before].slice(0, 3), ...(setNow && accountSets.has(setNow) ? { set: setNow } : {}) }), { path: new URL(sp.config.acsUrl).pathname, maxAge: 600, sameSite: 'None' });
+    // The browser's live set gets a fresh id before anyone signs in to it (see ACCOUNT SETS above).
+    const set = setNow && accountSets.has(setNow) ? renewSet(setNow) : undefined;
+    const pending = [cookie('saml_pending', sealed({ ids: [request.id, ...before].slice(0, 3), ...(set ? { set } : {}) }), { maxAge: 600, sameSite: 'None' })];
+    if (set) {
+      const longest = Math.max(...(accountSets.get(set) ?? []).map((x) => sessions.get(x)?.expires ?? 0));
+      pending.push(cookie('aset', set, { maxAge: Math.max(0, Math.floor((longest - Date.now()) / 1000)) }));
+    }
     if (request.binding === 'redirect') {
       res.writeHead(302, { location: request.url, 'set-cookie': pending, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
       res.end();
@@ -741,8 +767,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     const sp = await serviceProvider();
     const body = method === 'POST' ? await readBody(req) : undefined;
     const pending = unseal<Pending>(cookies(req).saml_pending);
-    const acsPath = new URL(sp.config.acsUrl).pathname;
-    const clearPending = cookie('saml_pending', '', { path: acsPath, maxAge: 0, sameSite: 'None' });
+    const clearPending = cookie('saml_pending', '', { maxAge: 0, sameSite: 'None' });
     try {
       const login = await sp.acs({ method, url: req.url ?? '/', body }, { requestId: pending?.ids });
       // Each AuthnRequest is answered once. The library has checked that InResponseTo is one this browser
@@ -751,37 +776,47 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       if (!login.inResponseTo || !firstAnswer(login.inResponseTo)) {
         throw new SamlError('replay', `the request ${login.inResponseTo ?? '(none)'} has already been answered`);
       }
+      // From here to `sessions.set` there is no `await`: two callbacks finishing at once cannot both read
+      // the sets and each write back a copy without the other's person.
+      const ids = pending?.ids ?? [];
+      const still = () => ids.filter((id) => !answeredRequests.has(id));
+      const pendingWith = (set: string | undefined) => still().length
+        ? cookie('saml_pending', sealed({ ids: still(), ...(set ? { set } : {}) }), { maxAge: 600, sameSite: 'None' })
+        : clearPending;
+      // The set this sign-in started from, while it is live. Only this browser's sealed cookie carries it,
+      // beside the request id the Response answered.
+      const live = pending?.set && accountSets.has(pending.set) ? pending.set : undefined;
+      const setNow = cookies(req).aset;
+      if (!live && siblingPlaced(ids)) {
+        // Another sign-in from this browser created its first set a moment ago and this call did not see
+        // it yet. The browser keeps that one; this person is not signed in here.
+        console.log(`sign-in of ${displayName(login)} not kept: another sign-in in the same browser finished at the same moment`);
+        res.writeHead(303, { location: '/?again=1', 'set-cookie': pendingWith(pending?.set), 'cache-control': 'no-store' });
+        res.end();
+        return;
+      }
+      if (setNow && setNow !== live && accountSets.has(setNow)) {
+        // The browser holds a live set this sign-in did not start from: planted, or changed by a sign-in
+        // started at the same moment. It is neither joined nor replaced.
+        throw new SamlError('validation', 'this browser\'s accounts changed while the sign-in was under way; start it again');
+      }
       if (sessions.size >= MAX_SESSIONS) {
         for (const [k, s] of sessions) if (s.expires <= Date.now()) sessions.delete(k);
       }
       if (sessions.size >= MAX_SESSIONS) throw new Error('too many sessions');
       const sid = randomBytes(32).toString('base64url');
       const until = Math.min(Date.now() + SESSION_MS, login.sessionNotOnOrAfter?.getTime() ?? Infinity);
-      // Into this browser's account set. A person already in it is signed in again in their own place
-      // (same account id, so their tabs keep their URL); anyone else is added. The set gets a NEW id at
-      // a sign-in, so a set id seen before a sign-in names nothing after it; a sibling sign-in this browser
-      // had outstanding (a second tab) joins the set that replaced it, through `setAliases`.
-      //
-      // From here to `sessions.set` there is no `await`: two callbacks finishing at once cannot both read
-      // the set and each write back a copy without the other's person.
-      const named = pending?.set ?? cookies(req).aset;
-      const { setId: from, joined } = setForSignIn(named, login.inResponseTo);
-      const accounts = accountsOfSet(from);
+      // Into the set: a person already in it is signed in again in their own place (same account id, so
+      // their tabs keep their URL); anyone else is added. A browser's first set claims its other requests.
+      const setId = live ?? randomBytes(32).toString('base64url');
+      if (!live) claim(ids, setId);
+      const accounts = accountsOfSet(live);
       const existing = accounts.find((a) => samePerson(a.session.login, login));
       const account = existing?.session.account ?? randomBytes(9).toString('base64url');
-      const setId = joined && from ? from : randomBytes(32).toString('base64url');
       const order = accounts.map((a) => (a.sid === existing?.sid ? sid : a.sid));
       if (!existing) order.push(sid);
-      if (from && from !== setId) {
-        accountSets.delete(from);
-        alias(from, setId, (pending?.ids ?? []).filter((id) => id !== login.inResponseTo && !answeredRequests.has(id)));
-      }
       if (existing) sessions.delete(existing.sid);
       accountSets.set(setId, order);
-      for (const x of order) {
-        const s = x === sid ? undefined : sessions.get(x);
-        if (s) s.setId = setId;
-      }
       sessions.set(sid, { login, expires: until, signals: [], setId, account });
       if (existing) {
         await dropTracked(existing.sid);
@@ -793,10 +828,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       const longest = Math.max(...order.map((x) => sessions.get(x)?.expires ?? 0));
       // Only the answered request leaves the pending cookie: another tab's sign-in, still outstanding, can
       // still finish after this response is applied.
-      const still = (pending?.ids ?? []).filter((id) => !answeredRequests.has(id));
-      const nextPending = still.length
-        ? cookie('saml_pending', sealed({ ids: still, set: setId }), { path: acsPath, maxAge: 600, sameSite: 'None' })
-        : clearPending;
+      const nextPending = pendingWith(setId);
       res.writeHead(303, { location: `/u/${account}/`, 'set-cookie': [nextPending, cookie('aset', setId, { maxAge: Math.floor((longest - Date.now()) / 1000) })], 'cache-control': 'no-store' });
       res.end();
     } catch (err) {
