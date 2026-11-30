@@ -68,7 +68,7 @@ new SignalsReceiver({
 });
 ```
 
-- **`eventsRequested` is what the stream asks for when it is created.** The transmitter delivers what it supports of that (`receiver.stream.events_delivered`). An existing stream keeps what it asked for originally. To change it, delete the stream at the transmitter and let `start()` create a new one.
+- **`eventsRequested` is what the stream asks for when it is created.** The transmitter delivers what it supports of that (`receiver.stream.events_delivered`). An existing stream is updated with PATCH so it asks for event types that were missing, including `pep-policies-changed` when an embedded PEP wants policy events. A refused PATCH is logged and the receiver still starts; the PEP is told that event is excluded.
 - **`endOn` only decides which events end sessions.** Every delivered event reaches its handlers either way.
 - **To end sessions only on some events of a type**, leave that type out of `endOn` and decide in a handler. For example, end the person's sessions on a `risk-level-change` only when its level is HIGH; see that event's section.
 

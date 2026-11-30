@@ -1,6 +1,6 @@
 # saml2-sp-nodejs
 
-A **SAML 2.0 service provider** for server-side Node.js applications: signed AuthnRequests, and Responses received on **HTTP-POST**, **HTTP-Redirect** or **HTTP-Artifact**, validated strictly, with encrypted assertions decrypted. Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 22.12+). Two runtime dependencies: [`xml-crypto`](https://github.com/node-saml/xml-crypto) and [`@xmldom/xmldom`](https://github.com/xmldom/xmldom). Everything else is `node:crypto`, `node:zlib` and `node:https`.
+A **SAML 2.0 service provider** for server-side Node.js applications: signed AuthnRequests, and Responses received on **HTTP-POST**, **HTTP-Redirect** or **HTTP-Artifact**, validated strictly, with encrypted assertions decrypted. Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 22.12+). Runtime dependencies: [`xml-crypto`](https://github.com/node-saml/xml-crypto), [`@xmldom/xmldom`](https://github.com/xmldom/xmldom), and [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs), which is loaded only when a `pep` section is present. Everything else is `node:crypto`, `node:zlib` and `node:https`.
 
 **Documentation:** <https://rcbj.github.io/saml2-sp-nodejs/> (guide, Shared Signals handlers, API reference)
 
@@ -68,6 +68,9 @@ const { ServiceProvider } = await import('saml2-sp-nodejs');   // or require('sa
 | `clockSkewSeconds` | `60` | How far the two clocks may disagree. |
 | `allowUnsolicited` | `false` | Accept a Response no request asked for (identity-provider-initiated sign-in). |
 | `signals` | `true` | CAEP and RISC. `"signals": false` turns them off: the service provider still signs in, and the application does not start a receiver or contact a transmitter. |
+| `pep` | absent | An embedded PEP. Off unless this object is present. `name` and `assertionKey` are required; `mode` defaults to `local`. [Using the iya-sts Remote PEP](https://rcbj.github.io/saml2-sp-nodejs/remote-pep.html). |
+| `ssf.clientCertificate`, `ssf.clientKey` | — | The receiver's TLS client identity. Give both, or neither to present the SP key pair. A PEM or a path relative to the configuration file. The key is PKCS#8. |
+| `ssf.addSubjects` | `true` | Queue Add Subject on `track` and Remove Subject when the last local session for that person ends. The application's opaque subject is added too, when the PEP wants policy events, and is never removed. |
 
 `ServiceProvider.create(config, { baseDir })` takes the same members as an object.
 
@@ -109,9 +112,11 @@ import { EVENT, ServiceProvider, SignalsReceiver } from 'saml2-sp-nodejs';
 const sp = await ServiceProvider.fromFile('saml.json');
 const signals = new SignalsReceiver({
   transmitter: 'https://idp.example.com',
-  // Mutual TLS with the SP's own key pair: no token, no secret.
-  tls: { ca: sp.config.idpCa, cert: sp.config.certificate.toString(),
-         key: sp.config.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string },
+  // Mutual TLS. Prefer the receiver's own certificate (ssf.clientCertificate / ssf.clientKey).
+  // Without that pair, present the SP key pair. No token, no secret.
+  tls: { ca: sp.config.idpCa,
+         cert: sp.config.ssfClientCertificate ?? sp.config.certificate.toString(),
+         key: sp.config.ssfClientKey ?? sp.config.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string },
   onEndSessions: (localIds, event) => { for (const id of localIds) sessionStore.destroy(id); },
 });
 signals.on(EVENT.credentialChange, (event) => console.log('credential changed:', event.payload.credential_type));
@@ -159,6 +164,10 @@ npx saml2-sp-nodejs metadata --config saml.json --out sp-metadata.xml
 | `sp.acs({ method, url, body? }, { requestId? })` | Validate the Response; resolves to a `SamlLogin`. `body` is the raw form text or a parsed object. |
 | `sp.metadata()` | This service provider's metadata. |
 | `sp.refreshMetadata()` | Read the IdP metadata again (a key rollover). |
+| `sp.decide(login, access)` | One access for a validated sign-in. 200 only for a Permit; a Deny and Unavailable are 403. Does not throw. |
+| `sp.decideSession(sessions, localId, login, access)` | The same, after the session index. An untracked or expired session is a Deny and the engine is not asked. |
+| `sp.pep()` | The embedded PEP, once a `pep` section has been started. |
+| `usernameOf(login)` | The username attribute, else undefined. The PEP's subject id uses it, then the NameID. |
 | `sp.idp`, `sp.config` | What was read. |
 | `MemoryReplayCache`, `ReplayCache` | The default replay cache, and the interface for a shared one (`checkAndRecord(id, expiresAt)`). |
 | `postFormHtml(action, fields, { nonce? })` | The auto-posting form page. |

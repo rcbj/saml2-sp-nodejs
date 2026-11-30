@@ -8,6 +8,7 @@ import { createPrivateKey, X509Certificate, type KeyObject } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { SamlError } from './errors.ts';
+import { pepSection } from './pep/saml-pep.ts';
 
 export type RequestBinding = 'redirect' | 'post';
 export type ResponseBinding = 'post' | 'redirect' | 'artifact';
@@ -60,6 +61,23 @@ export interface SamlConfig {
    * contact a transmitter. SAML sign-in does not use it. This service provider does not start a receiver.
    */
   signals?: boolean;
+  /**
+   * The Shared Signals transmitter, and optionally the receiver's own TLS client certificate. Both of
+   * `clientCertificate` and `clientKey`, or neither (then the receiver presents this service provider's key).
+   */
+  ssf?: {
+    transmitter?: string;
+    clientCertificate?: string;
+    clientKey?: string;
+    addSubjects?: boolean;
+    pollIntervalMs?: number;
+    [key: string]: unknown;
+  };
+  /**
+   * The embedded PEP. Absent, or null, means decisions are Unavailable. `assertionKey` is a PEM file of
+   * the PEP's own key, never this service provider's `privateKey` and never `ssf.clientKey`.
+   */
+  pep?: Record<string, unknown> | null;
 }
 
 /** The configuration with its files read and its defaults filled in. */
@@ -67,6 +85,8 @@ export interface ResolvedConfig {
   entityId: string;
   acsUrl: string;
   privateKey: KeyObject;
+  /** The private key's PEM, for the PEP's thumbprint check. It is not logged. */
+  privateKeyPem: string;
   certificate: X509Certificate;
   idpMetadata: string;
   requestBinding: RequestBinding;
@@ -80,6 +100,12 @@ export interface ResolvedConfig {
   allowUnsolicited: boolean;
   /** Present only when CAEP and RISC are off. Omitted means on: test `signals !== false`. */
   signals?: false;
+  /** The `pep` section with paths made absolute and defaults filled in. Absent when there is no section. */
+  pep?: Record<string, unknown>;
+  /** The receiver's TLS client certificate, PEM, when `ssf` names one. */
+  ssfClientCertificate?: string;
+  /** The receiver's TLS client key, PEM, when `ssf` names one. */
+  ssfClientKey?: string;
 }
 
 const looksLikePem = (v: string) => v.includes('-----BEGIN ');
@@ -121,9 +147,11 @@ export function resolveConfig(config: SamlConfig, baseDir = process.cwd()): Reso
     throw new SamlError('config', 'privateKey and certificate are required: every AuthnRequest is signed');
   }
   let privateKey: KeyObject;
+  let privateKeyPem: string;
   let certificate: X509Certificate;
   try {
-    privateKey = createPrivateKey(material(config.privateKey, baseDir, 'privateKey'));
+    privateKeyPem = material(config.privateKey, baseDir, 'privateKey');
+    privateKey = createPrivateKey(privateKeyPem);
     certificate = new X509Certificate(material(config.certificate, baseDir, 'certificate'));
   } catch (err) {
     if (err instanceof SamlError) throw err;
@@ -147,6 +175,7 @@ export function resolveConfig(config: SamlConfig, baseDir = process.cwd()): Reso
     entityId,
     acsUrl,
     privateKey,
+    privateKeyPem,
     certificate,
     idpMetadata,
     requestBinding: oneOf(config.requestBinding, ['redirect', 'post'] as const, 'redirect', 'requestBinding'),
@@ -160,7 +189,60 @@ export function resolveConfig(config: SamlConfig, baseDir = process.cwd()): Reso
   if (config.idpCa) out.idpCa = material(config.idpCa, baseDir, 'idpCa');
   if (config.idpEntityId) out.idpEntityId = config.idpEntityId;
   if (config.nameIdFormat) out.nameIdFormat = config.nameIdFormat;
+  const client = ssfClient(config.ssf, baseDir);
+  if (client) {
+    out.ssfClientCertificate = client.certificate;
+    out.ssfClientKey = client.key;
+  }
+  const pep = pepSection(config, baseDir, out.idpCa);
+  if (pep) out.pep = pep;
   return out;
+}
+
+/**
+ * `ssf.clientCertificate` and `ssf.clientKey`: both or neither. PEM text or a path. The pair must
+ * parse as an X.509 certificate and a PKCS#8 key (EC or RSA). A key that is not the certificate's
+ * is refused by the TLS handshake, not here.
+ */
+function ssfClient(ssf: SamlConfig['ssf'], baseDir: string): { certificate: string; key: string } | undefined {
+  if (!ssf || typeof ssf !== 'object' || Array.isArray(ssf)) return undefined;
+  for (const name of ['clientCertificate', 'clientKey'] as const) {
+    if (Object.prototype.hasOwnProperty.call(ssf, name) && ssf[name] != null && typeof ssf[name] !== 'string') {
+      throw new SamlError('config', `ssf.${name} must be a PEM, a file path or a placeholder`);
+    }
+  }
+  const cert = text(ssf.clientCertificate);
+  const key = text(ssf.clientKey);
+  if (!cert && !key) return undefined;
+  if (!cert || !key) {
+    throw new SamlError('config', 'ssf.clientCertificate and ssf.clientKey go together: give both, or neither to use the SP key pair');
+  }
+  const certPem = material(cert, baseDir, 'ssf.clientCertificate');
+  const keyPem = material(key, baseDir, 'ssf.clientKey');
+  requireTlsClientIdentity(certPem, keyPem);
+  return { certificate: certPem, key: keyPem };
+}
+
+function text(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value.trim()) return undefined;
+  return value.trim();
+}
+
+function requireTlsClientIdentity(certPem: string, keyPem: string): void {
+  try {
+    const certificates = certPem.split(/(?=-----BEGIN CERTIFICATE-----)/).filter((block) => block.includes('BEGIN CERTIFICATE'));
+    if (!certificates.length) throw new Error('no certificate');
+    const certificate = new X509Certificate(certificates[0]!);
+    if (!certificate.raw?.length) throw new Error('no certificate');
+    if (!/-----BEGIN PRIVATE KEY-----/.test(keyPem) && !/-----BEGIN ENCRYPTED PRIVATE KEY-----/.test(keyPem)) {
+      throw new Error('the key is not PKCS#8');
+    }
+    const key = createPrivateKey(keyPem);
+    if (key.asymmetricKeyType !== 'ec' && key.asymmetricKeyType !== 'rsa') throw new Error(`the key is ${key.asymmetricKeyType}`);
+  } catch (err) {
+    if (err instanceof SamlError) throw err;
+    throw new SamlError('config', `ssf.clientCertificate and ssf.clientKey are not a usable TLS client identity: ${(err as Error).message}`, { cause: err });
+  }
 }
 
 /** Reads a configuration file (JSON). Paths in it are relative to the file. `overrides` win over the file. */

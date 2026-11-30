@@ -52,6 +52,7 @@
   },
   "dependencies": {
     "@xmldom/xmldom": "^0.9.12",
+    "iya-pep": "github:rcbj/iya-pep-nodejs#develop",
     "xml-crypto": "^6.4.0"
   },
   "devDependencies": {

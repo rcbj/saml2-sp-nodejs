@@ -20,11 +20,10 @@ ADMIN_API_CLIENT_SECRET=… npm run configure-iya-sts
 3. **Writes this service provider's metadata** to `demo/generated/sp-metadata.xml` (the same as `npm run generate-metadata`) and **registers the application from it**: `POST /admin-api/applications/create` with the document in `samlSpMetadata`, which iya-sts consumes on create, or, when the application exists, `POST /admin-api/saml2/upload-metadata`. The assertion consumer service on its three bindings, the signing and encryption certificate and `AuthnRequestsSigned` all come from the document.
 4. **Pins assertion encryption** on the application: `saml2EncryptAssertion` TRUE, `saml2EncryptionAlgorithm` `aes256-gcm`, `saml2KeyTransportAlgorithm` `rsa-oaep`. (iya-sts already encrypts to a service provider whose metadata publishes an encryption key; these name the algorithms.)
 5. **Turns on `authn.multipleAccounts` for the realm** (`POST /admin-api/config/set`), so one browser may hold several signed-in people. The demo signs several people in to one browser. With the setting off, iya-sts ends the first person's session when the second signs in there, and sends CAEP `session-revoked` for it, which ends that person's account in the demo too.
-6. **With an `ssf` block in the configuration, and unless `"signals": false`, gives the application Shared Signals access by its own certificate** (mutual TLS: no token, no secret). `"signals": false` skips this step, does not require a transmitter, and leaves SAML sign-in unchanged. Omitted or `true` is the default:
+6. **With an `ssf` block in the configuration, and unless `"signals": false`, gives the application Shared Signals access** (mutual TLS: no token, no secret). `"signals": false` skips this step, does not require a transmitter, and leaves SAML sign-in unchanged. Omitted or `true` is the default:
    - `POST /admin-api/applications/add`: `oauthAllowedScope` `ssf.manage` (which includes read; iya-sts reads a certificate's scopes as declared);
    - `POST /admin-api/roles/add-member`: the application in `SSF_MANAGE`, the role that authorizes the scope;
-   - `POST /admin-api/tls/trust/add`: the SP certificate as a client trust anchor, so the TLS handshake accepts it (process-wide; at most 32 anchors);
-   - `POST /admin-api/applications/add-certificate` (iya-sts #1227): the certificate stored on the application entry, which makes a handshake presenting it this application at `/ssf/*`.
+   - `POST /admin-api/applications/issue-tls-client-certificate`: an EC P-256 key and a certificate from the realm's TLS client Issuing CA. The script stores them as `ssf.clientKey` (`demo/generated/ssf-client.key`, mode 0600) and `ssf.clientCertificate` (`demo/generated/ssf-client.crt`). The key comes back once, encrypted; `openssl` opens it and the password is not printed. Without this pair the receiver presents the SP key pair. An anchor and a stored copy an earlier run added for the SP certificate are removed. Nothing is added to the process-wide client-certificate truststore.
 7. **Fetches iya-sts's metadata for this application**, `/saml2/metadata/<entityID>`, checks it with the library's own reader, and saves it where `idpMetadata` points. Its entityID, the SSO and artifact resolution endpoints and the signing certificate come from it.
 8. **Creates a test user**, `saml-demo-user`. Its password is `SAML_DEMO_USER_PASSWORD`, or iya-sts generates one; the script writes a generated one to `demo/generated/saml-demo-user.password` (created mode 0600) and prints only that path, never the password. With `SAML_DEMO_USER_PASSWORD` set, an existing user's password is replaced.
 
@@ -36,6 +35,8 @@ Every step can be run again: an existing application has its metadata consumed a
 | `--config path` | Another configuration file. |
 | `--test-user name`, `--no-test-user` | Another test user, or none. |
 | `--dry-run` | Print the plan and send nothing. |
+| `--pep [local\|central]` | Set up the embedded PEP after the service provider is registered. A bare `--pep` is `local`. See [Using the iya-sts Remote PEP](remote-pep.md). |
+| `--pep-name name` | The PEP's service account. Default `pep-saml-demo`. |
 
 ### The management API secret
 
