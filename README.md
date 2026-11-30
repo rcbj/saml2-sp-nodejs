@@ -49,7 +49,7 @@ The container unit suite is `docker build --target test .`. That stage is not th
 
 ### Concurrency
 
-The library's objects that may be shared across concurrent requests, and those that are per browser, are listed in the package README's [Concurrency: what may be shared](packages/saml2-sp-nodejs/README.md#concurrency-what-may-be-shared). `npm test` runs the concurrency suites: `packages/saml2-sp-nodejs/test/concurrency.test.ts` and `demo/test/concurrency.test.ts`, which starts the demo and signs a dozen browsers in at once.
+The library's objects that may be shared across concurrent requests, and those that are per browser, are listed in the package README's [Concurrency: what may be shared](packages/saml2-sp-nodejs/README.md#concurrency-what-may-be-shared). `npm test` runs the concurrency suites: `packages/saml2-sp-nodejs/test/concurrency.test.ts` and `demo/test/concurrency.test.ts`, which starts the demo and signs a dozen browsers in at once, finishes two tabs of one browser together (both kept when the browser already has an account; one kept and nothing left of the other when it has none), and checks that no account set is joined or dropped across browsers.
 
 ## The iya-sts trust chain (`idpCa`)
 
