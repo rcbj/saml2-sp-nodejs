@@ -27,7 +27,7 @@ Open <http://localhost:3000> and pick a response binding:
 - **HTTP-Artifact**: the browser brings back only a reference. The demo's server resolves it with a signed `ArtifactResolve` to iya-sts's artifact resolution service.
 - **HTTP-Redirect**: the Response in the query string. The SAML Web SSO profile forbids this for a Response because a signed one rarely fits in a URL. With encryption on, iya-sts's Response is about 20 KB and does not reach the browser. It is there to show that.
 
-The AuthnRequest goes on HTTP-Redirect (`requestBinding` in `demo/saml.json`), signed. Sign in as `saml-demo-user`. The page shows the NameID, the binding, the session index, whether the assertion arrived encrypted, and every attribute iya-sts released.
+The AuthnRequest goes on HTTP-Redirect (`requestBinding` in `demo/saml.json`), signed. Sign in as `saml-demo-user`. The heading is the username, else the NameID. The page also shows the NameID, the binding, the session index, whether the assertion arrived encrypted, and every attribute iya-sts released. With a `pep` section it links `GET /attribute-protected` (allowed when the directory attribute `attr1` is `abc123`) and `/orders/42` (allowed on GET when the sign-in carried an AuthnContextClassRef; any other method is denied). Signed out, both are 401. Signed in, the status is the PEP's: 200 only for a Permit, 403 on a Deny or any failure.
 
 ## Several people in one browser
 
@@ -42,7 +42,7 @@ Verified on 8081 with two people in one browser and a tab each. A password chang
 
 ## Shared Signals: signed out by the identity provider
 
-`demo/saml.json`'s `ssf` block makes the demo a CAEP and RISC receiver. It keeps one poll stream at iya-sts, polls it every three seconds, and authenticates with mutual TLS using the SP's own key pair. That is the default (`"signals"` omitted or `true`). The shipped file keeps the `ssf` block, so this demo receives events.
+`demo/saml.json`'s `ssf` block makes the demo a CAEP and RISC receiver. It keeps one poll stream at iya-sts and polls it every three seconds. It authenticates with mutual TLS using the TLS client certificate the realm issued (`ssf.clientCertificate` and `ssf.clientKey`), and falls back to the SP key pair when that pair is absent. That is the default (`"signals"` omitted or `true`). The shipped file keeps the `ssf` block, so this demo receives events. `node scripts/configure-iya-sts.ts` writes the issued pair. `--pep` also writes the embedded PEP. See [Using the iya-sts Remote PEP](remote-pep.md).
 
 Set `"signals": false` to sign in without CAEP or RISC. The service provider still signs in. The demo does not start a receiver, even when the `ssf` block is still there, and it does not contact a transmitter or need transmitter metadata. The setup script then skips the Shared Signals role and scope. The events tab says signals are off.
 

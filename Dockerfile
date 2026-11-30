@@ -5,7 +5,8 @@
 # The demo app's image, and a test stage that is not part of it.
 # `docker build --target test .` runs the unit suite. `docker build .` does not: the test stage is a
 # sibling of the demo stage. The library is compiled in the build stage. The demo stage holds what runs
-# (the compiled library, its two runtime dependencies, and the demo, whose server.ts Node runs as it is)
+# (the compiled library, its runtime dependencies xml-crypto, @xmldom/xmldom and iya-pep, and the demo,
+# whose server.ts Node runs as it is)
 # plus the library sources and scripts/configure-iya-sts.ts, so that script runs inside this image.
 # The iya-sts listener CA trust chain IS in the image: idpCa's file, demo/generated/idp-ca.pem, which
 # the install script (scripts/configure-iya-sts.ts) wrote before the build. The key pair and both
@@ -51,6 +52,8 @@ COPY scripts/redirects.mjs scripts/trust-chain.mjs scripts/configure-iya-sts.ts 
 # chain, so a fresh clone and CI still build; naming the file, or a glob that matches nothing, fails
 # the build in both builders. It comes last, so a new chain rebuilds nothing else.
 COPY demo demo
+# The install script, run in this image, opens the realm-issued SSF client key and makes the PEP key.
+RUN apk add --no-cache openssl
 USER node
 EXPOSE 3000
 # PORT defaults to 3000 so a run that does not set it (the CI demo job) is still healthy.

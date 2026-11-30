@@ -55,6 +55,26 @@ export interface SamlLogin {
   assertionId: string;
 }
 
+/** Attributes read as a username, in order. The first non-empty value wins. A transient NameID is not one. */
+export const USERNAME_ATTRIBUTES = [
+  'username',
+  'preferred_username',
+  'urn:oid:0.9.2342.19200300.100.1.1',
+  'uid',
+  'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name',
+] as const;
+
+/** The person's username, when an attribute carries one. Absent when none of them does. */
+export function usernameOf(login: Pick<SamlLogin, 'attributes'>): string | undefined {
+  const attributes = login.attributes ?? {};
+  for (const name of USERNAME_ATTRIBUTES) {
+    for (const value of attributes[name] ?? []) {
+      if (value) return value;
+    }
+  }
+  return undefined;
+}
+
 export interface ValidationContext {
   entityId: string;
   acsUrl: string;
