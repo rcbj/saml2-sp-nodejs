@@ -22,6 +22,11 @@ RUN npm ci --workspaces --include-workspace-root --ignore-scripts
 COPY packages/saml2-sp-nodejs/tsconfig.json packages/saml2-sp-nodejs/
 COPY packages/saml2-sp-nodejs/src packages/saml2-sp-nodejs/src
 RUN npm run build -w packages/saml2-sp-nodejs
+# iya-pep's dist: an install from git leaves none (ensure-iya-pep.mjs says why). This builds the
+# commit the lockfile names, and the demo stage copies dist alone; no other package's install
+# scripts run. The test stage inherits it, so npm test's own call finds dist and returns.
+COPY scripts/ensure-iya-pep.mjs scripts/
+RUN node scripts/ensure-iya-pep.mjs && test -f node_modules/iya-pep/dist/index.js
 
 # The unit suite. Not the demo image: nothing later copies this stage.
 FROM build AS test
@@ -41,6 +46,7 @@ COPY packages/saml2-sp-nodejs/package.json packages/saml2-sp-nodejs/
 COPY demo/package.json demo/
 RUN npm ci --omit=dev --workspaces --include-workspace-root --ignore-scripts && npm cache clean --force
 COPY --from=build /src/packages/saml2-sp-nodejs/dist packages/saml2-sp-nodejs/dist
+COPY --from=build /src/node_modules/iya-pep/dist node_modules/iya-pep/dist
 # configure-iya-sts.ts imports the TypeScript sources. It runs in this image, not with node on the host.
 COPY --from=build /src/packages/saml2-sp-nodejs/src packages/saml2-sp-nodejs/src
 COPY scripts/redirects.mjs scripts/trust-chain.mjs scripts/configure-iya-sts.ts scripts/
