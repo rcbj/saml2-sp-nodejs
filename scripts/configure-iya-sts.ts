@@ -296,7 +296,7 @@ export function planFor(files: DemoFiles, base: string, testUser: string, spMeta
   const calls: Array<{ method: string; path: string; body: unknown; why: string }> = [
     {
       method: 'POST', path: `${base}/admin-api/applications/create`, why: `register ${files.entityId} from its metadata`,
-      body: { identifier: files.entityId, name: 'saml2-sp-nodejs demo', protocols: ['saml2'], fields: { samlSpMetadata: spMetadataXml } },
+      body: { identifier: files.entityId, name: 'saml2-sp demo', protocols: ['saml2'], fields: { samlSpMetadata: spMetadataXml } },
     },
     {
       method: 'POST', path: `${base}/admin-api/saml2/upload-metadata`, why: '(only if it already exists) consume the metadata again',

@@ -57,7 +57,7 @@ describe('configure-iya-sts', () => {
     const create = plan[0]!;
     assert.match(create.path, /\/admin-api\/applications\/create$/);
     assert.deepEqual(create.body, {
-      identifier: 'http://localhost:3000/saml/metadata', name: 'saml2-sp-nodejs demo', protocols: ['saml2'],
+      identifier: 'http://localhost:3000/saml/metadata', name: 'saml2-sp demo', protocols: ['saml2'],
       fields: { samlSpMetadata: '<md:EntityDescriptor/>' },
     });
     assert.match(plan[1]!.path, /\/admin-api\/saml2\/upload-metadata$/);
