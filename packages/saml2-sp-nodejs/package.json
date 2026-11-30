@@ -63,7 +63,7 @@
     }
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "iya-pep": "github:rcbj/iya-pep-nodejs#817bb22245d48e54718dde4bf91ff1cc85d92ac3",
     "typescript": "7.0.2"
   },
