@@ -74,7 +74,7 @@ if (settingsPath) {
           if (same) equal += 1;
           if (right) expected += 1;
           if (!(same && right)) {
-            mismatches.push({ phase, case: row.name, central: ca, centralWhy: c.why(), local: la, localWhy: l.why(), expected: want });
+            mismatches.push({ phase, case: row.name, central: ca, centralWhy: c.why, local: la, localWhy: l.why, expected: want });
           }
         }
         const report = { phase, casesRun: run, centralEqualsLocal: equal, equalExpected: expected, mismatches };

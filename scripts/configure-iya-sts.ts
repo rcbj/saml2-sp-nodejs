@@ -613,14 +613,22 @@ function writePepSection(configPath: string, name: string, mode: string): void {
   writeFileSync(configPath, `${JSON.stringify(raw, null, 2)}\n`);
 }
 
-function makePepKey(keyFile: string): void {
+/**
+ * Makes the PEP's P-256 key. It is written under umask 077, so the file is CREATED 0600 and is never
+ * readable by anyone else, not even between the write and a chmod (saml2-sp-rust's script does the
+ * same). A key left from an earlier run is narrowed to 0600 before it is overwritten.
+ */
+export function makePepKey(keyFile: string): void {
   mkdirSync(dirname(keyFile), { recursive: true });
+  if (existsSync(keyFile)) chmodSync(keyFile, 0o600);
+  const old = process.umask(0o077);
   try {
     execFileSync('openssl', ['genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', keyFile], { stdio: 'pipe' });
   } catch {
     throw new Error('openssl could not make the PEP\'s key (is openssl installed?)');
+  } finally {
+    process.umask(old);
   }
-  chmodSync(keyFile, 0o600);
 }
 
 function pepCsr(keyFile: string, name: string): string {

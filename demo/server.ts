@@ -54,7 +54,7 @@ import { readFileSync } from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { EVENT, MemorySessionIndex, SamlError, ServiceProvider, SignalsReceiver, addSubjectsSetting, decisionKind, statusMap, trackedFrom, usernameOf, type ResponseBinding, type SamlLogin, type SignalEvent } from 'saml2-sp-nodejs';
+import { EVENT, MemorySessionIndex, SamlError, ServiceProvider, SignalsReceiver, addSubjectsSetting, statusMap, trackedFrom, usernameOf, type ResponseBinding, type SamlLogin, type SignalEvent } from 'saml2-sp-nodejs';
 import { onPort } from '../scripts/redirects.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -813,7 +813,7 @@ async function protect(req: IncomingMessage, res: ServerResponse, path: string, 
   const id = attribute ? 'attr1' : orderId(path)!;
   const decision = await sp.decideSession(tracked, held.sid, held.session.login, { action, resourceType: type, resourceId: id });
   const note = '<p><small>The demo application\'s policy permits <code>read</code> on <code>attribute-protected</code> when your directory attribute <code>attr1</code> is <code>abc123</code>. The PEP asked iya-sts\'s PIP for it: it is not in your SAML assertion.</small></p>';
-  const kind = decisionKind(decision);
+  const kind = decision.kind;
   let html: string;
   if (kind === 'Permit') {
     html = attribute
@@ -821,11 +821,11 @@ async function protect(req: IncomingMessage, res: ServerResponse, path: string, 
       : page('Order', `<h1>Order ${esc(id)}</h1><p>The PEP permitted <code>${esc(action)}</code>.</p>`);
   } else if (kind === 'Deny') {
     const said = attribute
-      ? `The PEP denied it: ${esc(decision.why())}`
+      ? `The PEP denied it: ${esc(decision.why)}`
       : `The PEP denied <code>${esc(action)}</code> on order ${esc(id)}.`;
     html = page('Forbidden', `<h1>Not allowed</h1><p class="problem">${said}</p>${attribute ? note : ''}`);
   } else {
-    html = page('Forbidden', `<h1>No decision</h1><p class="problem">The PEP could not decide: ${esc(decision.why())}</p>${attribute ? note : ''}`);
+    html = page('Forbidden', `<h1>No decision</h1><p class="problem">The PEP could not decide: ${esc(decision.why)}</p>${attribute ? note : ''}`);
   }
   send(res, decision.httpStatus(), html);
 }

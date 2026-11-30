@@ -1,6 +1,6 @@
 # saml2-sp-nodejs
 
-A **SAML 2.0 service provider** for server-side Node.js applications, written in TypeScript and usable from JavaScript, and a demo app built on it. It signs every AuthnRequest, receives the Response on **HTTP-POST**, **HTTP-Artifact** or **HTTP-Redirect**, validates it strictly, and decrypts encrypted assertions. It depends on `xml-crypto`, `@xmldom/xmldom`, and, when a `pep` section is present, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs).
+A **SAML 2.0 service provider** for server-side Node.js applications, written in TypeScript and usable from JavaScript, and a demo app built on it. It signs every AuthnRequest, receives the Response on **HTTP-POST**, **HTTP-Artifact** or **HTTP-Redirect**, validates it strictly, and decrypts encrypted assertions. It depends on `xml-crypto`, `@xmldom/xmldom`, and, when a `pep` section is present, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs), an optional peer dependency pinned to a commit that you install to enable the embedded PEP ([docs/remote-pep.md](docs/remote-pep.md#build)).
 
 It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/saml2-sso.html)'s SAML 2.0 identity provider, and follows [`gnap-caep-js`](https://github.com/rcbj/gnap-caep-js)'s layout.
 

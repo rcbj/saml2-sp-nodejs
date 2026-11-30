@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 //
-// The embedded PEP's SAML wiring. Nothing here loads iya-pep or calls Pep.start.
+// The embedded PEP's SAML wiring. Nothing here calls Pep.start; a decision without a PEP loads iya-pep for its Decision.
 
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
@@ -9,7 +9,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { SamlError, ServiceProvider, addSubjectsSetting, decisionKind, deny, jwkThumbprint, pemThumbprint, pepSection, pepSubjectOf, resolveConfig, sameThumbprint, statusMap, unavailable, usernameOf, wantsEvents, type SamlLogin } from '../src/index.ts';
+import { SamlError, ServiceProvider, addSubjectsSetting, deny, jwkThumbprint, pemThumbprint, pepSection, pepSubjectOf, resolveConfig, sameThumbprint, statusMap, unavailable, usernameOf, wantsEvents, type SamlLogin } from '../src/index.ts';
 import { MemorySessionIndex } from '../src/ssf/session-index.ts';
 import { ACS, IDP_ENTITY, SP_CERT, SP_ENTITY, SP_KEY, idpMetadata } from './stub-idp.ts';
 
@@ -111,19 +111,19 @@ describe('pep wiring', () => {
     const sessions = new MemorySessionIndex();
     const missing = await sp.decideSession(sessions, 'sid', who, { action: 'read', resourceType: 'order', resourceId: '42' });
     assert.equal(missing.httpStatus(), 403);
-    assert.equal(missing.why(), 'no signed-in session');
-    assert.equal(decisionKind(missing), 'Deny');
+    assert.equal(missing.why, 'no signed-in session');
+    assert.equal(missing.kind, 'Deny');
     sessions.add({ localId: 'sid', person: 'alice', expiresAt: new Date(Date.now() - 5000) });
     assert.equal(sessions.contains('sid'), false);
-    assert.equal((await sp.decideSession(sessions, 'sid', who, { action: 'read', resourceType: 'order', resourceId: '42' })).why(), 'no signed-in session');
+    assert.equal((await sp.decideSession(sessions, 'sid', who, { action: 'read', resourceType: 'order', resourceId: '42' })).why, 'no signed-in session');
     sessions.add({ localId: 'live', person: 'alice' });
     const open = await sp.decideSession(sessions, 'live', who, { action: 'read', resourceType: 'order', resourceId: '42' });
     assert.equal(open.httpStatus(), 403);
-    assert.equal(open.why(), 'no pep section is configured');
+    assert.equal(open.why, 'no pep section is configured');
     assert.equal(open.isPermit(), false);
-    assert.equal(decisionKind(open), 'Unavailable');
+    assert.equal(open.kind, 'Unavailable');
     assert.equal(deny('x').httpStatus(), 403);
-    assert.equal(unavailable('y').kind(), 'Unavailable');
+    assert.equal(unavailable('y').kind, 'Unavailable');
   });
 
   it('compares a key to itself by its JWK thumbprint, and reads a PEP status with no secret', () => {

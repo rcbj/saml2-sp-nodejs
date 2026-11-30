@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: MIT
 // The setup script's plan, offline: what it registers, and where.
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { ACR_ATTRIBUTE, ENCRYPTION, MULTIPLE_ACCOUNTS, filesOf, idpMetadataUrl, metadataFor, ordersPolicy, parseArgs, pepPlan, planFor, realmOf, ssfCalls, ssfClientPlan } from './configure-iya-sts.ts';
+import { ACR_ATTRIBUTE, ENCRYPTION, MULTIPLE_ACCOUNTS, filesOf, idpMetadataUrl, makePepKey, metadataFor, ordersPolicy, parseArgs, pepPlan, planFor, realmOf, ssfCalls, ssfClientPlan } from './configure-iya-sts.ts';
 import { demoPort, endpointsFor, onPort } from './redirects.mjs';
 
 describe('configure-iya-sts', () => {
@@ -18,6 +18,31 @@ describe('configure-iya-sts', () => {
     privateKey: 'generated/sp.key', certificate: 'generated/sp.crt',
     idpMetadata: 'generated/idp-metadata.xml', idpCa: 'generated/idp-ca.pem',
   }));
+
+  it('creates the PEP key 0600 under umask 077, never readable by others between write and chmod', () => {
+    // A stand-in openssl on PATH writes the key and records the file's mode at that moment.
+    const dir = mkdtempSync(join(tmpdir(), 'saml-pepkey-'));
+    const seen = join(dir, 'seen');
+    const fake = join(dir, 'openssl');
+    writeFileSync(fake, `#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ "$1" = -out ]; then out="$2"; fi; shift; done\necho key > "$out"\nstat -c %a "$out" > ${JSON.stringify(seen)}\n`);
+    chmodSync(fake, 0o755);
+    const path = process.env.PATH;
+    const umask = process.umask(0o022);
+    process.env.PATH = `${dir}:${path ?? ''}`;
+    try {
+      const key = join(dir, 'generated', 'pep-key.pem');
+      makePepKey(key);
+      assert.equal(readFileSync(seen, 'utf8').trim(), '600', 'created 0600, not 0644 then narrowed');
+      assert.equal(statSync(key).mode & 0o777, 0o600);
+      assert.equal(process.umask(), 0o022, 'the umask is restored');
+      chmodSync(key, 0o644);
+      makePepKey(key);
+      assert.equal(statSync(key).mode & 0o777, 0o600, 'an existing key is narrowed before it is overwritten');
+    } finally {
+      process.env.PATH = path;
+      process.umask(umask);
+    }
+  });
 
   it('resolves the configuration\'s files next to it', () => {
     const files = filesOf(config);

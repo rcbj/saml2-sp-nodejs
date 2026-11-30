@@ -4,7 +4,7 @@ title: Using the iya-sts Remote PEP
 
 # Using the iya-sts Remote PEP
 
-This library can ask iya-sts's authorization policy whether a signed-in person (a validated `SamlLogin`) may do something to a resource in your application, through an embedded **Remote PEP** (Policy Enforcement Point). The PEP itself is [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) (`github:rcbj/iya-pep-nodejs#develop`). This library builds it from your configuration (`buildPep`), turns a SAML 2.0 sign-in into the PEP's subject, and hands it policy-change events from its Shared Signals stream. The design is [iya-sts #1206](https://github.com/rcbj/iya-sts/issues/1206).
+This library can ask iya-sts's authorization policy whether a signed-in person (a validated `SamlLogin`) may do something to a resource in your application, through an embedded **Remote PEP** (Policy Enforcement Point). The PEP itself is [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) (`github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34`, an optional peer dependency). This library builds it from your configuration (`buildPep`), turns a SAML 2.0 sign-in into the PEP's subject, and hands it policy-change events from its Shared Signals stream. The design is [iya-sts #1206](https://github.com/rcbj/iya-sts/issues/1206).
 
 The PEP never permits by default. A decision is a Permit, a Deny or Unavailable, and Unavailable (no policy held yet, iya-sts unreachable, or a failure while deciding, which the PEP catches) must be treated as a refusal. `decision.httpStatus()` is 200 for a Permit and 403 for a Deny and for Unavailable alike, never a 5xx a client might retry into a different answer. Whether the person is signed in at all (401) is your application's question, asked before the PEP's.
 
@@ -15,7 +15,7 @@ The PEP never permits by default. A decision is a Permit, a Deny or Unavailable,
 | | `central` | `local` |
 |---|---|---|
 | Who decides | iya-sts, per request (`POST /access/v1/evaluation`) | this process, with the PEP's own XACML engine |
-| Dependency | the `iya-pep` package (loaded only when a `pep` section is present; there is no feature flag) | the same package. `local` is the default mode |
+| Dependency | the `iya-pep` package, an optional peer dependency you install (see [Build](#build)) | the same package. `local` is the default mode |
 | Latency | one HTTPS round trip per decision | none after the first pull |
 | When iya-sts is down | every decision is Unavailable, and the Permit cache (if on) is emptied | decisions continue with the policies held |
 | Policy changes | at once | on the `pep-policies-changed` event, or the next poll |
@@ -66,11 +66,17 @@ If the application's entry restricts its Shared Signals streams with `ssfAllowed
 
 ## Build
 
-`packages/saml2-sp-nodejs/package.json` depends on `"iya-pep": "github:rcbj/iya-pep-nodejs#develop"`. The library loads it with `import('iya-pep')` only inside `buildPep`, when a `pep` section is present. A configuration with no section never loads it. There is no feature flag. A section that names no `mode` is `local`.
+The embedded PEP is optional, as saml2-sp-rust's `pep` feature is. `iya-pep` is an **optional peer dependency pinned to a commit**: `packages/saml2-sp-nodejs/package.json` names `"iya-pep": "github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34"` in `peerDependencies` (marked optional in `peerDependenciesMeta`) and in `devDependencies`, and the lockfile resolves that commit. npm does not install an optional peer for you. To enable the PEP, install the same commit in your application:
 
-Until that package is on npm, install fetches the git ref. This library does not vendor the engine. When the package cannot be loaded, `ServiceProvider.create` and `fromFile` fail starting the PEP with `npm test could not load iya-pep`.
+```bash
+npm install github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34
+```
 
-This library does not expand `env:` or `file:` prefixes. A value is PEM text or a path.
+The commit builds its `dist` in `prepare`. An install with `--ignore-scripts` skips that, so build it as the demo image does (`scripts/ensure-iya-pep.mjs`). The exported `IYA_PEP_SPEC` is the spec this release pins.
+
+Without the package the library builds and works: it loads `iya-pep` with `import('iya-pep')` only inside `buildPep`, when a `pep` section is present, and imports nothing from it statically, not even a type. A `pep` section without the package is refused: `ServiceProvider.create` and `fromFile` fail with a `config` error, `pep is configured, and the iya-pep package is not installed; install it to enable the embedded PEP: npm install github:rcbj/iya-pep-nodejs#…` (exported as `PEP_NOT_INSTALLED`). This library does not vendor the engine. A section that names no `mode` is `local`.
+
+The demo depends on the same commit, so its image has the PEP.
 
 ## Configure
 
@@ -88,7 +94,7 @@ Add a `pep` section to `saml.json`. The PEP is off unless it is present. The shi
 |---|---|---|
 | `name` | required | The PEP's service account (step 2). |
 | `mode` | `local` | `local` (the PEP pulls its application's policies and decides in process) or `central` (it asks iya-sts for every decision). |
-| `assertionKey` | required | The PEP's private key in PEM: a path. A relative one is resolved from the configuration file's directory, like `privateKey`. The file is not read at resolve time. The PEP reads it itself, and again when it changes. |
+| `assertionKey` | required | The PEP's private key in PEM: a path, or an `env:NAME` or `file:PATH` placeholder, expanded as saml2-sp-rust expands it (`env:NAME` is the variable's value, which may itself be a placeholder; `file:PATH` is the path; an unset variable is refused). A relative path is resolved from the configuration file's directory, like `privateKey`. The file is not read at resolve time. The PEP reads it itself, and again when it changes. |
 | `pdpUrl` | the identity provider's entityID. iya-sts's SAML entityID is the realm's issuer, so this is the service's URL with the realm prefix | iya-sts, with `/realm/<id>` for a realm. When that entityID is not an http(s) URL, name the service here. |
 | `application` | `entityId` | The application the PEP is bound to (step 3). |
 | `clientId` | `sts-remote-pep` | The client the PEP's assertion is presented through. |
@@ -117,14 +123,16 @@ const decision = await sp.decideSession(receiver.sessionIndex(), localId, login,
 });
 const status = decision.httpStatus(); // 200 for a Permit, 403 for anything else
 if (decision.isPermit()) {
-  serve(decision.obligations());
-} else if (decision.kind() === 'Deny') {
-  forbidden(status, decision.why());
+  serve(decision.obligations);
+} else if (decision.kind === 'Deny') {
+  forbidden(status, decision.why);
 } else {
-  forbidden(status, decision.why()); // Unavailable: fail closed
+  forbidden(status, decision.why); // Unavailable: fail closed
 }
 // Without a receiver: await sp.decide(login, access)
 ```
+
+The decision is `iya-pep`'s `Decision`, as every Rust library re-exports `iya_pep::Decision`. This library exports its type as `Decision` (with `Obligation`; `AccessDecision` is the same type under this library's earlier name). The type is declared here, member for member the package's (`npm test` fails if they differ), so that your project type-checks without the optional package installed. `kind` (`Permit`, `Deny` or `Unavailable`), `why`, `obligations` and `advice` are properties; `isPermit()` and `httpStatus()` are methods. A decision this library makes without asking the engine (no `pep` section, or a session that ended) is the same class, or, when the package is not installed, an object of the same shape.
 
 `httpStatus()` is the rule rather than a convention. The demo's two protected pages take their status from it.
 
@@ -219,13 +227,13 @@ The PEP's credential is the same in both modes: a certified key and a DPoP-bound
 | Policy changes take minutes to apply (`local`) | The stream doesn't carry the event: check `ssfAllowedEvents` (step 6) and the receiver's log for a refused stream update. |
 | The configuration is refused for the assertion key | It is `privateKey`, or `ssf.clientKey`, or the receiver's TLS client key. The PEP needs a key of its own. |
 | `pep.pdpUrl` and the identity provider's entityID | That entityID is not an http(s) URL. Name the service in `pep.pdpUrl`. |
-| `npm test could not load iya-pep` | The git dependency did not install. The engine is not vendored. |
+| `pep is configured, and the iya-pep package is not installed` | Install the pinned commit (see [Build](#build)). The engine is not vendored. |
 
 ## Testing central against local
 
 Both modes must give the same answer to the same question. This library holds the case table at `packages/saml2-sp-nodejs/test/authzen/cases.json`: the catalogue rows and policies, and 45 cases, each a SAML sign-in, an access and the answer your application would see. The catalogue attribute id in that table is `urn:saml-sp:acr`. The demo's install script uses `urn:example:acr`, the row every sibling demo shares. The two are not the same row.
 
-- `npm test`, and `docker build --target test .`, runs the wiring (subject id, section defaults, the key refusals, a Deny for an untracked or expired session, stream state) and, when `iya-pep` loads, the table through a `local` PEP against a stub PDP. The live comparison registers nothing unless `AUTHZEN_LIVE` is set, so the suite does not contact a running iya-sts.
+- `npm test`, and `docker build --target test .`, runs the wiring (subject id, section defaults and `assertionKey` placeholders, the key refusals, a Deny for an untracked or expired session, stream state) and the table through a `local` PEP against a stub PDP. `iya-pep` is a dev dependency, so those tests always run; `pep-optional.test.ts` also runs the library in a child process that cannot see `iya-pep`, where it works and refuses a `pep` section, and checks that `package.json` and the lockfile pin the same commit. The live comparison registers nothing unless `AUTHZEN_LIVE` is set, so the suite does not contact a running iya-sts.
 - `IYA_STS_IMAGE=<an iya-sts image> python3 scripts/live_authzen.py` (or `IYA_STS_URL` for a running one) provisions a fresh iya-sts as the steps above describe, with two PEPs, one per mode, and asks every case of both. It fails where central and local differ, or either differs from the table. Its ports are `LIVE_STS_PORT` (18518) and `LIVE_DEMO_PORT` (18618, which only names the SP).
 - `python3 scripts/live_iya_sts.py --pep` (or `LIVE_PEP=1`) checks the demo in `central`, then again from a `local` copy of the same file: `GET /orders/42` permitted, any other method denied, `GET /attribute-protected` permitted for the test user and denied for a second user whose `attr1` is `not-abc123`. It then replaces the demo's own orders policy and requires the next `GET /orders/42` to be 403 because the `pep-policies-changed` event arrived, not because a poll interval elapsed. Ports stay 18554 and 18654.
 - `python3 scripts/live_ui.py` does the two pages in a headless browser (Playwright's image, in Docker), for the test user and the second user. Ports are 18519 and 18619.
@@ -236,7 +244,7 @@ None of these bind 3000, 8081 or 18481–18495. None of them print a secret.
 
 With a `pep` section, the demo protects `GET /attribute-protected` (`read` of `attribute-protected` / `attr1`) and `/orders/<id>` (`read` on GET, `write` on any other method, type `order`, id the path segment). No sign-in is 401, and the body says to sign in first; it does not redirect. The status after that is `decision.httpStatus()`: 200 on a Permit, 403 on a Deny and on Unavailable. When the service provider will not load, the page is 403 as well. The first non-expired account in the `aset` cookie is the subject, shown by username. `decideSession` uses the index the receiver shares, so a session that was signed out or ended by an event is a Deny even if a cookie still names it.
 
-One command sets the demo up: `node scripts/configure-iya-sts.ts --pep` (local) or `--pep central` (`--pep-name`, default `pep-saml-demo`), inside the demo image. After registering the service provider it does steps 2 to 6, gives the test user `attr1=abc123`, and writes the `pep` section (`name`, `mode`, `assertionKey` `generated/pep-key.pem`), keeping other members. The Shared Signals receiver's TLS client certificate is the one the realm issues (`generated/ssf-client.key` mode 0600 and `generated/ssf-client.crt`). The SP certificate is not added to the process-wide truststore. An anchor an earlier run added is removed. `--dry-run` lists every call and prints no secret.
+One command sets the demo up: `node scripts/configure-iya-sts.ts --pep` (local) or `--pep central` (`--pep-name`, default `pep-saml-demo`), inside the demo image. After registering the service provider it does steps 2 to 6, gives the test user `attr1=abc123`, makes the PEP's key under umask 077, so `generated/pep-key.pem` is created 0600 and never readable by anyone else, and writes the `pep` section (`name`, `mode`, `assertionKey` `generated/pep-key.pem`), keeping other members. The Shared Signals receiver's TLS client certificate is the one the realm issues (`generated/ssf-client.key` mode 0600 and `generated/ssf-client.crt`). The SP certificate is not added to the process-wide truststore. An anchor an earlier run added is removed. `--dry-run` lists every call and prints no secret.
 
 ```sh
 docker compose build
