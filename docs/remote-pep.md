@@ -112,7 +112,7 @@ An unknown member is refused. `ServiceProvider.create` and `fromFile` start the 
 import { ServiceProvider, SignalsReceiver } from 'saml2-sp-nodejs';
 
 const sp = await ServiceProvider.fromFile('saml.json');
-const decision = sp.decideSession(receiver.sessionIndex(), localId, login, {
+const decision = await sp.decideSession(receiver.sessionIndex(), localId, login, {
   action: 'read', resourceType: 'order', resourceId: orderId,
 });
 const status = decision.httpStatus(); // 200 for a Permit, 403 for anything else
@@ -123,7 +123,7 @@ if (decision.isPermit()) {
 } else {
   forbidden(status, decision.why()); // Unavailable: fail closed
 }
-// Without a receiver: sp.decide(login, access)
+// Without a receiver: await sp.decide(login, access)
 ```
 
 `httpStatus()` is the rule rather than a convention. The demo's two protected pages take their status from it.

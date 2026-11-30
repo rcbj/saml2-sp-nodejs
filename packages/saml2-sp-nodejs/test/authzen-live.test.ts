@@ -64,8 +64,8 @@ if (settingsPath) {
         let expected = 0;
         for (const row of TABLE.cases.filter((item) => phaseOf(item) === phase)) {
           run += 1;
-          const c = ask(central, row);
-          const l = ask(local, row);
+          const c = await ask(central, row);
+          const l = await ask(local, row);
           const ca = answerOf(c);
           const la = answerOf(l);
           const same = JSON.stringify(ca) === JSON.stringify(la);

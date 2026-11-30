@@ -109,15 +109,15 @@ describe('pep wiring', () => {
     assert.equal(sp.pep(), undefined);
     const who = login({ nameId: 'alice' });
     const sessions = new MemorySessionIndex();
-    const missing = sp.decideSession(sessions, 'sid', who, { action: 'read', resourceType: 'order', resourceId: '42' });
+    const missing = await sp.decideSession(sessions, 'sid', who, { action: 'read', resourceType: 'order', resourceId: '42' });
     assert.equal(missing.httpStatus(), 403);
     assert.equal(missing.why(), 'no signed-in session');
     assert.equal(decisionKind(missing), 'Deny');
     sessions.add({ localId: 'sid', person: 'alice', expiresAt: new Date(Date.now() - 5000) });
     assert.equal(sessions.contains('sid'), false);
-    assert.equal(sp.decideSession(sessions, 'sid', who, { action: 'read', resourceType: 'order', resourceId: '42' }).why(), 'no signed-in session');
+    assert.equal((await sp.decideSession(sessions, 'sid', who, { action: 'read', resourceType: 'order', resourceId: '42' })).why(), 'no signed-in session');
     sessions.add({ localId: 'live', person: 'alice' });
-    const open = sp.decideSession(sessions, 'live', who, { action: 'read', resourceType: 'order', resourceId: '42' });
+    const open = await sp.decideSession(sessions, 'live', who, { action: 'read', resourceType: 'order', resourceId: '42' });
     assert.equal(open.httpStatus(), 403);
     assert.equal(open.why(), 'no pep section is configured');
     assert.equal(open.isPermit(), false);

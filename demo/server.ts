@@ -811,7 +811,7 @@ async function protect(req: IncomingMessage, res: ServerResponse, path: string, 
   const action = attribute || method === 'GET' ? 'read' : 'write';
   const type = attribute ? 'attribute-protected' : 'order';
   const id = attribute ? 'attr1' : orderId(path)!;
-  const decision = sp.decideSession(tracked, held.sid, held.session.login, { action, resourceType: type, resourceId: id });
+  const decision = await sp.decideSession(tracked, held.sid, held.session.login, { action, resourceType: type, resourceId: id });
   const note = '<p><small>The demo application\'s policy permits <code>read</code> on <code>attribute-protected</code> when your directory attribute <code>attr1</code> is <code>abc123</code>. The PEP asked iya-sts\'s PIP for it: it is not in your SAML assertion.</small></p>';
   const kind = decisionKind(decision);
   let html: string;

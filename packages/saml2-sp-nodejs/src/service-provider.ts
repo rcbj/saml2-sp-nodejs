@@ -137,9 +137,9 @@ export class ServiceProvider {
 
   /**
    * Decides one access for a validated sign-in. With no `pep` section the answer is Unavailable:
-   * nothing here permits by default.
+   * nothing here permits by default. Resolves, because the engine's decision is asynchronous.
    */
-  decide(login: SamlLogin, access: AccessRequest): AccessDecision {
+  async decide(login: SamlLogin, access: AccessRequest): Promise<AccessDecision> {
     if (!this.#pep || !this.#engine) return unavailable('no pep section is configured');
     return this.#pep.decide(engineSubject(this.#engine, subjectOf(login)), engineAccess(this.#engine, access));
   }
@@ -148,7 +148,7 @@ export class ServiceProvider {
    * {@link decide} for the local session `localId` in `sessions` (the receiver's index). A session
    * that ended, or was never tracked, is denied without asking the engine.
    */
-  decideSession(sessions: { contains(localId: string): boolean } | undefined, localId: string | undefined, login: SamlLogin, access: AccessRequest): AccessDecision {
+  async decideSession(sessions: { contains(localId: string): boolean } | undefined, localId: string | undefined, login: SamlLogin, access: AccessRequest): Promise<AccessDecision> {
     if (!sessions || localId == null || !sessions.contains(localId)) return deny('no signed-in session');
     return this.decide(login, access);
   }

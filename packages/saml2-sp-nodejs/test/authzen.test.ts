@@ -51,7 +51,7 @@ async function stub(phase: string): Promise<{ url: string; close(): Promise<void
     const chunks: Buffer[] = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
-      const path = (req.url ?? '').replace(/^\/realm\/azn/, '');
+      const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname.replace(/^\/realm\/azn/, '');
       const send = (status: number, body: unknown, type = 'application/json') => {
         const raw = typeof body === 'string' ? body : JSON.stringify(body);
         res.writeHead(status, { 'content-type': type });
@@ -121,7 +121,7 @@ describe('authzen table', () => {
         assert.equal(roots, subjectRoots.size, `every subject row of the table was read: ${status.lastError ?? ''}`);
         for (const row of TABLE.cases.filter((item) => phaseOf(item) === phase)) {
           run += 1;
-          const decision = ask(sp, row);
+          const decision = await ask(sp, row);
           const answer = answerOf(decision);
           const want = row.expect as { decision: string; obligations?: Array<{ type: unknown; properties: unknown }> };
           if (!isExpected(answer, want)) failures.push(`${String(row.name)} [${phase}]: ${JSON.stringify(answer)} (${decision.why()}), the table says ${JSON.stringify(want)}`);

@@ -164,8 +164,8 @@ npx saml2-sp-nodejs metadata --config saml.json --out sp-metadata.xml
 | `sp.acs({ method, url, body? }, { requestId? })` | Validate the Response; resolves to a `SamlLogin`. `body` is the raw form text or a parsed object. |
 | `sp.metadata()` | This service provider's metadata. |
 | `sp.refreshMetadata()` | Read the IdP metadata again (a key rollover). |
-| `sp.decide(login, access)` | One access for a validated sign-in. 200 only for a Permit; a Deny and Unavailable are 403. Does not throw. |
-| `sp.decideSession(sessions, localId, login, access)` | The same, after the session index. An untracked or expired session is a Deny and the engine is not asked. |
+| `await sp.decide(login, access)` | One access for a validated sign-in. 200 only for a Permit; a Deny and Unavailable are 403. Does not throw. |
+| `await sp.decideSession(sessions, localId, login, access)` | The same, after the session index. An untracked or expired session is a Deny and the engine is not asked. |
 | `sp.pep()` | The embedded PEP, once a `pep` section has been started. |
 | `usernameOf(login)` | The username attribute, else undefined. The PEP's subject id uses it, then the NameID. |
 | `sp.idp`, `sp.config` | What was read. |

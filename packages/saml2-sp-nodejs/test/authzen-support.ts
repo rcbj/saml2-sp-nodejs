@@ -98,7 +98,7 @@ export function accessOf(row: Record<string, unknown>): AccessRequest {
   return out;
 }
 
-export function ask(sp: ServiceProvider, row: Record<string, unknown>): AccessDecision {
+export async function ask(sp: ServiceProvider, row: Record<string, unknown>): Promise<AccessDecision> {
   const who = loginOf(row);
   const access = accessOf(row);
   if (row.session === undefined) return sp.decide(who, access);

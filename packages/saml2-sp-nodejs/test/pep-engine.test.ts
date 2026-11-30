@@ -93,7 +93,7 @@ describe('iya-pep engine', () => {
       const chunks: Buffer[] = [];
       req.on('data', (c) => chunks.push(c));
       req.on('end', () => {
-        const path = req.url ?? '';
+        const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
         if (path.startsWith('/xacml/pep/policies')) policies += 1;
         if (path.startsWith('/access/v1/evaluation')) evaluation += 1;
         const send = (status: number, body: unknown, type = 'application/json') => {
@@ -131,16 +131,16 @@ describe('iya-pep engine', () => {
       const pep = sp.pep();
       assert.ok(pep);
       assert.equal(pep.config().signals, false);
-      const closed = sp.decide(who(), { action: 'read', resourceType: 'order', resourceId: '42' });
+      const closed = await sp.decide(who(), { action: 'read', resourceType: 'order', resourceId: '42' });
       assert.equal(decisionKind(closed), 'Unavailable');
       policiesUp = true;
       const deadline = Date.now() + 8000;
       while (Date.now() < deadline && !holds(pep)) await new Promise((r) => setTimeout(r, 100));
       assert.equal(holds(pep), true, `the poll pulled once the service answered: ${JSON.stringify(pep.status())}`);
-      assert.equal(sp.decide(who(), { action: 'read', resourceType: 'order', resourceId: '42' }).isPermit(), true);
-      assert.equal(decisionKind(sp.decide(who(), { action: 'write', resourceType: 'order', resourceId: '42' })), 'Deny');
-      assert.equal(sp.decide(who(), { action: 'read', resourceType: 'order', resourceId: '42' }).httpStatus(), 200);
-      assert.equal(sp.decide(who(), { action: 'write', resourceType: 'order', resourceId: '42' }).httpStatus(), 403);
+      assert.equal((await sp.decide(who(), { action: 'read', resourceType: 'order', resourceId: '42' })).isPermit(), true);
+      assert.equal(decisionKind(await sp.decide(who(), { action: 'write', resourceType: 'order', resourceId: '42' })), 'Deny');
+      assert.equal((await sp.decide(who(), { action: 'read', resourceType: 'order', resourceId: '42' })).httpStatus(), 200);
+      assert.equal((await sp.decide(who(), { action: 'write', resourceType: 'order', resourceId: '42' })).httpStatus(), 403);
       assert.equal(evaluation, 0, 'decided in process');
       assert.ok(policies >= 2, `policies were requested ${policies} times`);
     } finally {

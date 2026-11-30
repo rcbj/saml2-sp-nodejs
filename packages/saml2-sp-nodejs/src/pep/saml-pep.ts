@@ -207,17 +207,30 @@ export function sameThumbprint(pem: string | undefined, thumbprint: string | und
   return pemThumbprint(pem) === thumbprint;
 }
 
-/** The engine, as this module calls it. Loaded only by {@link buildPep}. */
+/**
+ * The engine, as this module calls it. Loaded only by {@link buildPep}.
+ * `iya-pep` exports `fromJson`, `user` and `access` as functions and `Pep.create`.
+ * It does not export `PepConfig`, `Subject` or `Access` values.
+ */
 export interface PepEngine {
-  Pep: {
-    create(config: unknown): PepHandle;
-    POLICIES_CHANGED_EVENT?: string;
-  };
-  PepConfig: { fromJson(node: unknown, defaultPdpUrl: string, defaultApplication: string): unknown };
-  Subject: { user(id: string, properties: Record<string, unknown>): unknown };
-  Access: {
-    of(action: string, resourceType: string, resourceId: string): EngineAccess;
-  };
+  Pep: { create(config: unknown): EnginePep };
+  fromJson(section: unknown, defaultPdpUrl: string, defaultApplication: string): unknown;
+  user(id: string, properties: Record<string, unknown>): unknown;
+  access(action: string, resourceType: string, resourceId: string): EngineAccess;
+  /** The thumbprint `keyThumbprint()` is taken from, when the package exports it. */
+  pemThumbprint?(pem: string): string | undefined;
+}
+
+/** The package's PEP, before this module gives it the shape the rest of the library calls. */
+interface EnginePep {
+  readonly config: { mode?: unknown; permitCacheMs?: number; application?: string };
+  keyThumbprint(): string;
+  start(): void | Promise<void>;
+  stop(): void | Promise<void>;
+  decide(subject: unknown, access: unknown): Promise<unknown> | unknown;
+  onPolicyEvent(event: unknown): boolean | void | Promise<boolean | void>;
+  setEventStream?(state: unknown): void;
+  status(): unknown;
 }
 
 interface EngineAccess {
@@ -232,7 +245,8 @@ export interface PepHandle {
   keyThumbprint(): string;
   start(): void | Promise<void>;
   stop?(): void | Promise<void>;
-  decide(subject: unknown, access: unknown): AccessDecision;
+  /** Resolves: the engine's `decide` is asynchronous in both modes. */
+  decide(subject: unknown, access: unknown): Promise<AccessDecision>;
   onPolicyEvent(event: unknown): boolean | void | Promise<boolean | void>;
   setEventStream?(state: unknown): void;
   status(): unknown;
@@ -262,7 +276,7 @@ export async function buildPep(section: Record<string, unknown>, idpEntityId: st
   const engine = await loadEngine();
   let config: unknown;
   try {
-    config = engine.PepConfig.fromJson(section, idpEntityId || '', entityId || '');
+    config = engine.fromJson(section, idpEntityId || '', entityId || '');
   } catch (err) {
     let detail = pepDetail(err);
     if (!Object.prototype.hasOwnProperty.call(section, 'pdpUrl') && detail.startsWith('pep.pdpUrl')) {
@@ -272,7 +286,7 @@ export async function buildPep(section: Record<string, unknown>, idpEntityId: st
   }
   let pep: PepHandle;
   try {
-    pep = engine.Pep.create(config);
+    pep = adaptPep(engine.Pep.create(config));
   } catch (err) {
     throw new SamlError('config', pepDetail(err), { cause: err });
   }
@@ -282,10 +296,11 @@ export async function buildPep(section: Record<string, unknown>, idpEntityId: st
   } catch (err) {
     throw new SamlError('config', pepDetail(err), { cause: err });
   }
-  if (sameThumbprint(spKeyPem, thumbprint)) {
+  // `keyThumbprint()` is the engine's value, so prefer the engine's PEM function when it has one.
+  if (sameEngineThumbprint(engine, spKeyPem, thumbprint)) {
     throw new SamlError('config', "pep.assertionKey is the service provider's privateKey (its signing, decryption and TLS client key); the PEP needs a key of its own");
   }
-  if (ssfClientKeyPem && sameThumbprint(ssfClientKeyPem, thumbprint)) {
+  if (ssfClientKeyPem && sameEngineThumbprint(engine, ssfClientKeyPem, thumbprint)) {
     throw new SamlError('config', 'pep.assertionKey is ssf.clientKey (the Shared Signals receiver\'s TLS client key); the PEP needs a key of its own');
   }
   return { pep, engine };
@@ -300,34 +315,82 @@ async function loadEngine(): Promise<PepEngine> {
   } catch (err) {
     throw new SamlError('config', MISSING, { cause: err });
   }
-  const root = (mod.Pep ? mod : (mod.default as Record<string, unknown> | undefined) ?? mod) as Record<string, unknown>;
+  const nested = mod.default && typeof mod.default === 'object' ? mod.default as Record<string, unknown> : undefined;
+  const root = (mod.Pep ? mod : nested ?? mod) as Record<string, unknown>;
   const Pep = root.Pep as PepEngine['Pep'] | undefined;
-  const PepConfig = root.PepConfig as PepEngine['PepConfig'] | undefined;
-  const Subject = root.Subject as PepEngine['Subject'] | undefined;
-  const Access = root.Access as PepEngine['Access'] | undefined;
-  if (!Pep?.create || !PepConfig?.fromJson || !Subject?.user || !Access?.of) {
-    throw new SamlError('config', MISSING);
+  const fromJson = root.fromJson as PepEngine['fromJson'] | undefined;
+  const user = root.user as PepEngine['user'] | undefined;
+  const access = root.access as PepEngine['access'] | undefined;
+  const pemThumbprintOf = root.pemThumbprint as PepEngine['pemThumbprint'] | undefined;
+  if (!Pep?.create || !fromJson || !user || !access) throw new SamlError('config', MISSING);
+  return { Pep, fromJson, user, access, pemThumbprint: pemThumbprintOf };
+}
+
+/**
+ * The engine's `config` is a property; callers here use a method. Its decision's
+ * `why`, `kind` and `obligations` are properties, and `decide` returns a promise.
+ */
+function adaptPep(enginePep: EnginePep): PepHandle {
+  return {
+    config: () => enginePep.config,
+    keyThumbprint: () => enginePep.keyThumbprint(),
+    start: () => enginePep.start(),
+    stop: () => enginePep.stop(),
+    decide: async (subject, access) => asAccessDecision(await enginePep.decide(subject, access)),
+    onPolicyEvent: (event) => enginePep.onPolicyEvent(event),
+    setEventStream: (state) => { enginePep.setEventStream?.(state); },
+    status: () => enginePep.status(),
+  };
+}
+
+function asAccessDecision(decision: unknown): AccessDecision {
+  if (!decision || typeof decision !== 'object') return unavailable('the PEP returned no decision');
+  const row = decision as {
+    isPermit?: () => boolean;
+    why?: (() => string) | string;
+    httpStatus?: () => number;
+    kind?: unknown;
+    obligations?: (() => unknown[]) | unknown[];
+  };
+  if (
+    typeof row.why === 'function' && typeof row.kind === 'function' && typeof row.obligations === 'function'
+    && typeof row.isPermit === 'function' && typeof row.httpStatus === 'function'
+  ) {
+    return row as AccessDecision;
   }
-  return { Pep, PepConfig, Subject, Access };
+  const why = typeof row.why === 'function' ? String(row.why.call(row)) : typeof row.why === 'string' ? row.why : '';
+  const obligationsRaw = typeof row.obligations === 'function' ? row.obligations.call(row) : row.obligations;
+  const obligations = Array.isArray(obligationsRaw) ? obligationsRaw : [];
+  return new LocalDecision(decisionKind(row), why, obligations);
+}
+
+function sameEngineThumbprint(engine: PepEngine, pem: string | undefined, thumbprint: string): boolean {
+  if (!pem || !thumbprint) return false;
+  if (engine.pemThumbprint) {
+    const theirs = engine.pemThumbprint(pem);
+    if (typeof theirs === 'string') return theirs === thumbprint;
+  }
+  return pemThumbprint(pem) === thumbprint;
 }
 
 /** The engine's subject and access for one decision. */
 export function engineSubject(engine: PepEngine, subject: PepSubject): unknown {
-  return engine.Subject.user(subject.id, subject.properties);
+  return engine.user(subject.id, subject.properties);
 }
 
 export function engineAccess(engine: PepEngine, access: AccessRequest): unknown {
-  const built = engine.Access.of(access.action, access.resourceType, access.resourceId);
+  const built = engine.access(access.action, access.resourceType, access.resourceId);
   if (access.actionProperties) built.actionProperties = access.actionProperties;
   if (access.resourceProperties) built.resourceProperties = access.resourceProperties;
   if (access.context) built.context = access.context;
   return built;
 }
 
-/** A decision's kind, spelled Permit, Deny or Unavailable. */
-export function decisionKind(decision: { isPermit?: () => boolean; kind?: () => unknown }): 'Permit' | 'Deny' | 'Unavailable' {
-  if (decision.isPermit?.()) return 'Permit';
-  const kind = decision.kind?.();
+/** A decision's kind, spelled Permit, Deny or Unavailable. `kind` may be a method or the engine's property. */
+export function decisionKind(decision: { isPermit?: () => boolean; kind?: unknown }): 'Permit' | 'Deny' | 'Unavailable' {
+  if (typeof decision.isPermit === 'function' && decision.isPermit.call(decision)) return 'Permit';
+  const raw = decision.kind;
+  const kind = typeof raw === 'function' ? raw.call(decision) : raw;
   const name = typeof kind === 'string' ? kind : kind && typeof kind === 'object' && 'name' in kind ? String((kind as { name: unknown }).name) : String(kind ?? '');
   if (/^deny$/i.test(name)) return 'Deny';
   if (/^permit$/i.test(name)) return 'Permit';

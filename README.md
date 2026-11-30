@@ -76,7 +76,7 @@ Ask iya-sts whether a signed-in person may act on a resource. The PEP is [`iya-p
 ```
 
 ```ts
-const decision = sp.decideSession(receiver.sessionIndex(), localId, login, {
+const decision = await sp.decideSession(receiver.sessionIndex(), localId, login, {
   action: 'read', resourceType: 'order', resourceId: '42',
 });
 const status = decision.httpStatus(); // 200 for a Permit, 403 for anything else
