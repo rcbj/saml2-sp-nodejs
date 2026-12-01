@@ -153,6 +153,10 @@ describe('configure-iya-sts', () => {
     const explicit = endpointsFor(file.entityId, file.acsUrl, { publicUrl: 'http://app.test:9', publicUrlGiven: true, port: 3001 });
     assert.equal(explicit.entityId, 'http://app.test:9/saml/metadata');
     assert.equal(explicit.acsUrl, 'http://app.test:9/saml/acs');
+    const plain = endpointsFor('saml2-sp-nodejs-demo', 'http://localhost:3000/saml/acs', { publicUrl: 'http://app.test:9', publicUrlGiven: true, port: 3001 });
+    assert.equal(plain.entityId, 'saml2-sp-nodejs-demo');
+    assert.equal(plain.acsUrl, 'http://app.test:9/saml/acs');
+    assert.equal(onPort('saml2-sp-nodejs-demo', 3001), 'saml2-sp-nodejs-demo');
     assert.equal(demoPort('3000', '3001'), 3001);
     assert.equal(demoPort('3001', ''), 3001);
     assert.equal(demoPort('3000', 'nope'), 3000);
