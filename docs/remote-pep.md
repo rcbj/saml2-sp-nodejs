@@ -4,7 +4,7 @@ title: Using the iya-sts Remote PEP
 
 # Using the iya-sts Remote PEP
 
-This library can ask iya-sts's authorization policy whether a signed-in person (a validated `SamlLogin`) may do something to a resource in your application, through an embedded **Remote PEP** (Policy Enforcement Point). The PEP itself is [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) (`github:rcbj/iya-pep-nodejs#1d146706b0137c5573739c1fe19078de7eef5183`, an optional peer dependency). This library builds it from your configuration (`buildPep`), turns a SAML 2.0 sign-in into the PEP's subject, and hands it policy-change events from its Shared Signals stream. The design is [iya-sts #1206](https://github.com/rcbj/iya-sts/issues/1206).
+This library can ask iya-sts's authorization policy whether a signed-in person (a validated `SamlLogin`) may do something to a resource in your application, through an embedded **Remote PEP** (Policy Enforcement Point). The PEP itself is [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) (`github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2`, an optional peer dependency). This library builds it from your configuration (`buildPep`), turns a SAML 2.0 sign-in into the PEP's subject, and hands it policy-change events from its Shared Signals stream. The design is [iya-sts #1206](https://github.com/rcbj/iya-sts/issues/1206).
 
 The PEP never permits by default. A decision is a Permit, a Deny or Unavailable, and Unavailable (no policy held yet, iya-sts unreachable, or a failure while deciding, which the PEP catches) must be treated as a refusal. `decision.httpStatus()` is 200 for a Permit and 403 for a Deny and for Unavailable alike, never a 5xx a client might retry into a different answer. Whether the person is signed in at all (401) is your application's question, asked before the PEP's.
 
@@ -66,10 +66,10 @@ If the application's entry restricts its Shared Signals streams with `ssfAllowed
 
 ## Build
 
-The embedded PEP is optional, as saml2-sp-rust's `pep` feature is. `iya-pep` is an **optional peer dependency pinned to a commit**: `packages/saml2-sp-nodejs/package.json` names `"iya-pep": "github:rcbj/iya-pep-nodejs#1d146706b0137c5573739c1fe19078de7eef5183"` in `peerDependencies` (marked optional in `peerDependenciesMeta`) and in `devDependencies`, and the lockfile resolves that commit. npm does not install an optional peer for you. To enable the PEP, install the same commit in your application:
+The embedded PEP is optional, as saml2-sp-rust's `pep` feature is. `iya-pep` is an **optional peer dependency pinned to a commit**: `packages/saml2-sp-nodejs/package.json` names `"iya-pep": "github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2"` in `peerDependencies` (marked optional in `peerDependenciesMeta`) and in `devDependencies`, and the lockfile resolves that commit. npm does not install an optional peer for you. To enable the PEP, install the same commit in your application:
 
 ```bash
-npm install github:rcbj/iya-pep-nodejs#1d146706b0137c5573739c1fe19078de7eef5183
+npm install github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2
 ```
 
 The commit builds its `dist` in `prepare`. An install with `--ignore-scripts` skips that, so build it as the demo image does (`scripts/ensure-iya-pep.mjs`). The exported `IYA_PEP_SPEC` is the spec this release pins.
