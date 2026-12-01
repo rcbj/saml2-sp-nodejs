@@ -242,6 +242,8 @@ None of these bind 3000, 8081 or 18481–18495. None of them print a secret.
 
 ## The demo
 
+The signed-in home page has three tabs: **Identity**, **CAEP & RISC events**, and **Policy enforcement**. On the events tab the button is **Request verification event**. The policy tab is four collapsible panes: Decisions (how many, allowed, denied, unavailable, stopped by an obligation, and the mean and slowest time), Cached policy, The PEP, and Control plane. Denied counts refusals. With no PEP configured the tab says there is no policy enforcement point.
+
 With a `pep` section, the demo protects `GET /attribute-protected` (`read` of `attribute-protected` / `attr1`) and `/orders/<id>` (`read` on GET, `write` on any other method, type `order`, id the path segment). No sign-in is 401, and the body says to sign in first; it does not redirect. The status after that is `decision.httpStatus()`: 200 on a Permit, 403 on a Deny and on Unavailable. When the service provider will not load, the page is 403 as well. The subject is the account in the URL, `/u/<account>/attribute-protected` or `/u/<account>/orders/<id>`, and the page names it. Without an account in the URL the page decides only when one person is signed in to the browser; with several it answers 409 and links each. `decideSession` uses the index the receiver shares, so a session that was signed out or ended by an event is a Deny even if a cookie still names it.
 
 One command sets the demo up: `node scripts/configure-iya-sts.ts --pep` (local) or `--pep central` (`--pep-name`, default `pep-saml-demo`), inside the demo image. After registering the service provider it does steps 2 to 6, gives the test user `attr1=abc123`, makes the PEP's key under umask 077, so `generated/pep-key.pem` is created 0600 and never readable by anyone else, and writes the `pep` section (`name`, `mode`, `assertionKey` `generated/pep-key.pem`), keeping other members. The Shared Signals receiver's TLS client certificate is the one the realm issues (`generated/ssf-client.key` mode 0600 and `generated/ssf-client.crt`). The SP certificate is not added to the process-wide truststore. An anchor an earlier run added is removed. `--dry-run` lists every call and prints no secret.
@@ -256,7 +258,7 @@ docker compose up --build
 
 Run it again against the same iya-sts to switch the mode: the account, the key and an administrator's policy are kept, and the PEP is bound again. `GET /live-status` includes the PEP's status under `pep`. The image copies `demo/saml.json` in when it is built, so rebuild after the script writes the section. Compose mounts `demo/generated`, which holds the PEP's key and the receiver's key. Neither enters the image (`.dockerignore` admits only `idp-ca.pem`).
 
-The signed-in home page links the two protected pages. `GET /pep-status` returns the PEP's status as JSON and is 401 without a sign-in. This demo does not add a third tab or a `pep.js` pane.
+The signed-in home page links the two protected pages. `GET /pep-status` returns the PEP's status as JSON and is 401 without a sign-in. The demo does not ship `pep.js`; the panes are drawn with the page.
 
 ## See also
 

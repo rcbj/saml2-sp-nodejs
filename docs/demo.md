@@ -50,7 +50,7 @@ Verified on 8081 with two people in one browser and a tab each. A password chang
 
 Set `"signals": false` to sign in without CAEP or RISC. The service provider still signs in. The demo does not start a receiver, even when the `ssf` block is still there, and it does not contact a transmitter or need transmitter metadata. The setup script then skips the Shared Signals role and scope. The events tab says signals are off.
 
-Once you're signed in, the page has two tabs. **Identity** shows what the SAML assertion said. **CAEP & RISC events** shows two things:
+Once you're signed in, the page has three tabs. **Identity** shows what the SAML assertion said. **Policy enforcement** is four collapsible panes (Decisions, Cached policy, The PEP, and Control plane). Denied counts refusals. With no PEP configured the tab says there is no policy enforcement point. **CAEP & RISC events** shows two things:
 
 - **The Shared Signals stream:** the receiver's state, the stream and its poll endpoint, how it authenticates, every event type it delivers (marked CAEP or RISC), and which of them end the session. A **Request verification event** button asks iya-sts to send the stream's verification event.
 - **The event log:** every CAEP and RISC event about this session or its person, plus the verification events this session asked for, newest first. Each entry shows its family, what the demo did ("ended this session", or "recorded; this session continues"), the subject (the person's `urn:uuid:` subject, the IdP session), every member the event carried (`initiating_entity`, `reason_admin`, `credential_type`, …) and its `jti`.

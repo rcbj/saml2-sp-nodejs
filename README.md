@@ -25,6 +25,8 @@ See the [package README](packages/saml2-sp-nodejs/README.md) for the reference a
 
 ## Run the demo
 
+The signed-in home page has three tabs: **Identity**, **CAEP & RISC events** (**Request verification event**), and **Policy enforcement** (four panes: Decisions, Cached policy, The PEP, and Control plane). [docs/remote-pep.md](docs/remote-pep.md) describes them.
+
 ```sh
 npm install
 npm run generate-keys                  # the SP's signing and encryption key pair
