@@ -365,8 +365,11 @@ function safe(text: string): string {
 }
 
 function assertCounts(html: string, decisions: number, allowed: number, refused: number): void {
-  for (const [key, value] of [['decisions', decisions], ['allowed', allowed], ['refused', refused]] as const) {
+  for (const [key, value] of [['Decisions', decisions], ['Allowed', allowed], ['Denied', refused]] as const) {
     assert.ok(html.includes(`<th>${key}</th><td>${value}</td>`), `${key} ${value}: ${outline(html)}`);
+  }
+  for (const id of ['pep-decisions', 'pep-cached-policy', 'pep-the-pep', 'pep-control-plane']) {
+    assert.ok(html.includes(`id="${id}"`), `${id}: ${outline(html)}`);
   }
 }
 
@@ -483,9 +486,11 @@ describe('demo flow', () => {
       assert.equal(events.split('class="log-item"').length - 1, 0, outline(events));
       await until('the orders policy', async () => {
         const page = await text(allowed.browser, `/u/${allowed.account}/?tab=pep`);
-        if (!page.html.includes('<th>holdsPolicy</th><td>true</td>')) return outline(page.html);
-        if (!page.html.includes('<th>policyCount</th><td>1</td>')) return outline(page.html);
-        if (!page.html.includes(`<th>name</th><td>${PEP}</td>`)) return outline(page.html);
+        if (!page.html.includes('<th>Policies held</th><td>1</td>')) return outline(page.html);
+        if (!page.html.includes(`<th>Name</th><td>${PEP}</td>`)) return outline(page.html);
+        for (const id of ['pep-decisions', 'pep-cached-policy', 'pep-the-pep', 'pep-control-plane']) {
+          if (!page.html.includes(`id="${id}"`)) return outline(page.html);
+        }
         assertCounts(page.html, 0, 0, 0);
         return undefined;
       });

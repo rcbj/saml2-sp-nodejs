@@ -34,15 +34,21 @@ describe('the signed-in home tabs', () => {
     const html = policyPanel({ name: 'demo', mode: 'local', decisions: 4, allowed: 3, refused: 1, lastError: null });
     assert.match(html, /<h2>Policy enforcement<\/h2>/);
     assert.match(html, /<table class="facts">/);
-    assert.match(html, /<tr><th>name<\/th><td>demo<\/td><\/tr>/);
-    assert.match(html, /<tr><th>mode<\/th><td>local<\/td><\/tr>/);
-    assert.match(html, /<tr><th>decisions<\/th><td>4<\/td><\/tr>/);
-    assert.match(html, /<tr><th>allowed<\/th><td>3<\/td><\/tr>/);
-    assert.match(html, /<tr><th>refused<\/th><td>1<\/td><\/tr>/);
+    assert.match(html, /id="pep-decisions"/);
+    assert.match(html, /id="pep-cached-policy"/);
+    assert.match(html, /id="pep-the-pep"/);
+    assert.match(html, /id="pep-control-plane"/);
+    assert.match(html, /<tr><th>Name<\/th><td>demo<\/td><\/tr>/);
+    assert.match(html, /<tr><th>Mode<\/th><td>local<\/td><\/tr>/);
+    assert.match(html, /<tr><th>Decisions<\/th><td>4<\/td><\/tr>/);
+    assert.match(html, /<tr><th>Allowed<\/th><td>3<\/td><\/tr>/);
+    assert.match(html, /<tr><th>Denied<\/th><td>1<\/td><\/tr>/);
     const nested = policyPanel({ decisions: { total: 2, allowed: 1, denied: 1 } });
-    assert.match(nested, /<tr><th>allowed<\/th><td>1<\/td><\/tr>/);
-    assert.match(nested, /<tr><th>denied<\/th><td>1<\/td><\/tr>/);
-    assert.match(nested, /<tr><th>decisions<\/th>/);
+    assert.match(nested, /<tr><th>Decisions<\/th><td>2<\/td><\/tr>/);
+    assert.match(nested, /<tr><th>Allowed<\/th><td>1<\/td><\/tr>/);
+    assert.match(nested, /<tr><th>Denied<\/th><td>1<\/td><\/tr>/);
+    assert.doesNotMatch(nested, /\[object Object\]/);
+    assert.doesNotMatch(nested, /"total"/);
   });
 
   it('keeps the verification button and does not acknowledge with that phrase', () => {
