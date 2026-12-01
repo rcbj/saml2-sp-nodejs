@@ -1,5 +1,5 @@
 {
-  "entityId": "http://localhost:3000/saml/metadata",
+  "entityId": "saml2-sp-nodejs-demo",
   "acsUrl": "http://localhost:3000/saml/acs",
   "privateKey": "generated/sp.key",
   "certificate": "generated/sp.crt",
