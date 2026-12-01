@@ -35,7 +35,7 @@ FROM build AS test
 RUN apk add --no-cache openssl
 COPY packages/saml2-sp-nodejs/test packages/saml2-sp-nodejs/test
 COPY packages/saml2-sp-nodejs/tsconfig.check.json packages/saml2-sp-nodejs/
-COPY demo/saml.json demo/server.ts demo/
+COPY demo/saml.json demo/server.ts demo/sections.ts demo/
 # demo/test runs the demo as a process of its own and signs many browsers in at once.
 COPY demo/public demo/public
 COPY demo/test demo/test

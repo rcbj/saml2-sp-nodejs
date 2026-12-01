@@ -146,6 +146,19 @@ function postTogether(b: Browser, answers: Array<[string, string]>): Promise<Res
 const status = async (b: Browser) => (await (await b.get('/live-status')).json()) as { signedIn: boolean; subject: string | null; events: unknown[] };
 const canOpen = async (b: Browser, account: string) => (await b.get(`/u/${account}/`, { keep: false })).status === 200;
 
+function assertHomeTabs(page: string, account: string, active: 'identity' | 'events' | 'pep'): void {
+  const base = `/u/${account}`;
+  assert.ok(page.includes('<nav class="page-tabs" role="tablist" aria-label="Sections">'), 'tablist');
+  for (const id of ['identity', 'events', 'pep'] as const) {
+    const selected = id === active ? 'true' : 'false';
+    assert.ok(page.includes(`href="${base}/?tab=${id}" aria-selected="${selected}"`), `${id} ${selected}`);
+  }
+  assert.ok(page.includes('>Identity</a>'));
+  assert.ok(page.includes('CAEP &amp; RISC events <span class="count" id="signal-count">'));
+  assert.ok(page.includes('>Policy enforcement</a>'));
+  assert.ok(page.includes(`<div role="tabpanel" id="panel" data-base="${base}" data-tab="${active}"`), 'panel');
+}
+
 async function until(what: string, check: () => Promise<boolean>, ms = 5000): Promise<void> {
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -201,6 +214,22 @@ describe('concurrency: the demo', () => {
     if (process.exitCode) console.log(log.slice(-4000));
   });
 
+  it('the signed-in home has Identity, events, and policy tabs', async () => {
+    const b = new Browser();
+    const signed = await signIn(b, 'tab-ada');
+    assert.equal(signed.status, 303, log);
+    const home = await (await b.get(`/u/${signed.account}/`, { keep: false })).text();
+    assertHomeTabs(home, signed.account, 'identity');
+    const events = await (await b.get(`/u/${signed.account}/?tab=events`, { keep: false })).text();
+    assertHomeTabs(events, signed.account, 'events');
+    assert.match(events, /<h2>Event log<\/h2>/);
+    assert.doesNotMatch(events, /verification event requested/i);
+    const policy = await (await b.get(`/u/${signed.account}/?tab=pep`, { keep: false })).text();
+    assertHomeTabs(policy, signed.account, 'pep');
+    assert.match(policy, /<h2>Policy enforcement<\/h2>/);
+    assert.match(policy, /No policy enforcement point is configured\./);
+  });
+
   it(`concurrency: ${N} browsers sign ${N} people in at once; each sees only itself`, async () => {
     const people = Array.from({ length: N }, (_, i) => ({ b: new Browser(), who: `user${i}` }));
     const done = await Promise.all(people.map((p) => signIn(p.b, p.who)));
@@ -254,6 +283,7 @@ describe('concurrency: the demo', () => {
         assert.equal(await canOpen(view, account), true, `round ${round}: the kept account, whichever response came last`);
         assert.equal((await status(view)).subject, who[kept], `round ${round}: only the kept person is signed in here`);
         const page = await (await view.get(`/u/${account}/`, { keep: false })).text();
+        assertHomeTabs(page, account, 'identity');
         assert.match(page, new RegExp(`>${who[kept]}<`));
         assert.doesNotMatch(page, new RegExp(`>${who[1 - kept]}<`), `round ${round}: the other person is not in the account list`);
       }
