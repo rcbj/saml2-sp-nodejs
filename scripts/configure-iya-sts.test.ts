@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: MIT
 // The setup script's plan, offline: what it registers, and where.
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { ENCRYPTION, MULTIPLE_ACCOUNTS, filesOf, metadataFor, ssfCalls, idpMetadataUrl, parseArgs, planFor, realmOf } from './configure-iya-sts.ts';
+import { ACR_ATTRIBUTE, ENCRYPTION, MULTIPLE_ACCOUNTS, filesOf, idpMetadataUrl, makePepKey, metadataFor, ordersPolicy, parseArgs, pepPlan, planFor, realmOf, ssfCalls, ssfClientPlan } from './configure-iya-sts.ts';
 import { demoPort, endpointsFor, onPort } from './redirects.mjs';
 
 describe('configure-iya-sts', () => {
@@ -18,6 +18,31 @@ describe('configure-iya-sts', () => {
     privateKey: 'generated/sp.key', certificate: 'generated/sp.crt',
     idpMetadata: 'generated/idp-metadata.xml', idpCa: 'generated/idp-ca.pem',
   }));
+
+  it('creates the PEP key 0600 under umask 077, never readable by others between write and chmod', () => {
+    // A stand-in openssl on PATH writes the key and records the file's mode at that moment.
+    const dir = mkdtempSync(join(tmpdir(), 'saml-pepkey-'));
+    const seen = join(dir, 'seen');
+    const fake = join(dir, 'openssl');
+    writeFileSync(fake, `#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ "$1" = -out ]; then out="$2"; fi; shift; done\necho key > "$out"\nstat -c %a "$out" > ${JSON.stringify(seen)}\n`);
+    chmodSync(fake, 0o755);
+    const path = process.env.PATH;
+    const umask = process.umask(0o022);
+    process.env.PATH = `${dir}:${path ?? ''}`;
+    try {
+      const key = join(dir, 'generated', 'pep-key.pem');
+      makePepKey(key);
+      assert.equal(readFileSync(seen, 'utf8').trim(), '600', 'created 0600, not 0644 then narrowed');
+      assert.equal(statSync(key).mode & 0o777, 0o600);
+      assert.equal(process.umask(), 0o022, 'the umask is restored');
+      chmodSync(key, 0o644);
+      makePepKey(key);
+      assert.equal(statSync(key).mode & 0o777, 0o600, 'an existing key is narrowed before it is overwritten');
+    } finally {
+      process.env.PATH = path;
+      process.umask(umask);
+    }
+  });
 
   it('resolves the configuration\'s files next to it', () => {
     const files = filesOf(config);
@@ -40,22 +65,30 @@ describe('configure-iya-sts', () => {
     assert.deepEqual(Object.fromEntries(sets.map((s) => [s.attribute, s.value])), ENCRYPTION);
     assert.ok(plan.some((c) => c.path === 'https://localhost:8081/saml2/metadata/http%3A%2F%2Flocalhost%3A3000%2Fsaml%2Fmetadata'));
     assert.deepEqual(plan.find((c) => c.path.endsWith('/admin-api/config/set'))?.body, MULTIPLE_ACCOUNTS);
-    assert.match(plan[plan.length - 1]!.path, /\/users\/create$/);
+    const createUser = plan.filter((c) => c.path.endsWith('/users/create'));
+    assert.equal(createUser.length, 1);
+    assert.ok(plan.some((c) => c.path.endsWith('/policies/define-person-attribute')));
+    assert.deepEqual(plan.find((c) => c.path.endsWith('/users/set-attribute'))?.body, { user: 'saml-demo-user', attribute: 'attr1', value: 'abc123' });
     assert.equal(planFor(files, 'https://localhost:8081', '', 'x').some((c) => c.path.endsWith('/users/create')), false);
   });
 
-  it('with an ssf block, gives the application Shared Signals access by its own certificate', () => {
+  it('with an ssf block, declares Shared Signals access and plans a realm TLS client certificate', () => {
     const withSsf = join(dir, 'saml-ssf.json');
     writeFileSync(withSsf, JSON.stringify({ ...JSON.parse(readFileSync(config, 'utf8')), ssf: { transmitter: 'https://localhost:8081' } }));
     const files = filesOf(withSsf);
     assert.equal(files.ssfTransmitter, 'https://localhost:8081');
-    const calls = ssfCalls(files, 'https://localhost:8081', 'PEM');
+    const calls = ssfCalls(files, 'https://localhost:8081');
     assert.deepEqual(calls.map((c) => c.path.replace('https://localhost:8081/admin-api', '')),
-      ['/applications/add', '/roles/add-member', '/tls/trust/add', '/applications/add-certificate']);
+      ['/applications/add', '/roles/add-member']);
     assert.deepEqual(calls[0]!.body, { application: 'http://localhost:3000/saml/metadata', attribute: 'oauthAllowedScope', value: 'ssf.manage' });
     assert.deepEqual(calls[1]!.body, { role: 'SSF_MANAGE', kind: 'application', member: 'http://localhost:3000/saml/metadata' });
-    assert.ok(planFor(files, 'https://localhost:8081', '', 'x').some((c) => c.path.endsWith('/applications/add-certificate')));
-    assert.ok(!planFor(filesOf(config), 'https://localhost:8081', '', 'x').some((c) => c.path.endsWith('/applications/add-certificate')), 'no ssf block, no access');
+    const plan = planFor(files, 'https://localhost:8081', '', 'x');
+    assert.ok(plan.some((c) => c.path.endsWith('/applications/issue-tls-client-certificate')));
+    assert.deepEqual(ssfClientPlan(files, 'https://localhost:8081')[1]!.body, {
+      application: files.entityId, password: '<one-time>', keyAlg: 'ec-p256', label: 'saml2-sp demo SSF',
+    });
+    assert.ok(!plan.some((c) => c.path.endsWith('/tls/trust/add') || c.path.endsWith('/applications/add-certificate')));
+    assert.ok(!planFor(filesOf(config), 'https://localhost:8081', '', 'x').some((c) => c.path.includes('issue-tls-client-certificate')), 'no ssf block, no access');
   });
 
   it('with signals false, skips Shared Signals access and does not require a transmitter', () => {
@@ -95,6 +128,16 @@ describe('configure-iya-sts', () => {
     assert.throws(() => parseArgs(['--idp', 'http://idp.test'], {}), /https/);
     assert.throws(() => parseArgs(['--public-url', ''], {}), /empty/);
     assert.throws(() => parseArgs(['--bogus'], {}), /Unknown argument/);
+    assert.equal(parseArgs(['--pep'], {}).pep, 'local');
+    assert.equal(parseArgs(['--pep', 'central', '--pep-name', 'pep-a'], {}).pep, 'central');
+    assert.equal(parseArgs(['--pep', 'central', '--pep-name', 'pep-a'], {}).pepName, 'pep-a');
+    assert.throws(() => parseArgs(['--pep', 'bogus'], {}), /central or local/);
+    const files = filesOf(config);
+    const lines = pepPlan(files, 'https://localhost:8081', 'pep-saml-demo', 'local').join('\n');
+    assert.match(lines, new RegExp(ACR_ATTRIBUTE));
+    assert.match(ordersPolicy(), /urn:example:acr/);
+    assert.match(ordersPolicy('samlspdemolocked', 'deny'), /read_effect|deny/);
+    assert.doesNotMatch(ordersPolicy('samlspdemolocked', 'deny'), /integerGreaterThan/);
   });
 
   it('registers a loopback entityID and ACS on the port the demo listens on', () => {
@@ -110,6 +153,10 @@ describe('configure-iya-sts', () => {
     const explicit = endpointsFor(file.entityId, file.acsUrl, { publicUrl: 'http://app.test:9', publicUrlGiven: true, port: 3001 });
     assert.equal(explicit.entityId, 'http://app.test:9/saml/metadata');
     assert.equal(explicit.acsUrl, 'http://app.test:9/saml/acs');
+    const plain = endpointsFor('saml2-sp-nodejs-demo', 'http://localhost:3000/saml/acs', { publicUrl: 'http://app.test:9', publicUrlGiven: true, port: 3001 });
+    assert.equal(plain.entityId, 'saml2-sp-nodejs-demo');
+    assert.equal(plain.acsUrl, 'http://app.test:9/saml/acs');
+    assert.equal(onPort('saml2-sp-nodejs-demo', 3001), 'saml2-sp-nodejs-demo');
     assert.equal(demoPort('3000', '3001'), 3001);
     assert.equal(demoPort('3001', ''), 3001);
     assert.equal(demoPort('3000', 'nope'), 3000);

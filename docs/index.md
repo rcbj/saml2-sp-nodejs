@@ -12,7 +12,7 @@ A **SAML 2.0 service provider** for **server-side** Node.js applications: the tr
 - **Encryption**: `EncryptedAssertion`, `EncryptedID` and `EncryptedAttribute` decrypted with `node:crypto` (AES-GCM/CBC, RSA-OAEP; PKCS#1 v1.5 refused), and an option that refuses a plaintext assertion.
 - **Metadata both ways**: this service provider's written from its configuration, the identity provider's read from a file or a URL.
 
-It is TypeScript and works from JavaScript, needs no web framework, and depends on [`xml-crypto`](https://github.com/node-saml/xml-crypto) and [`@xmldom/xmldom`](https://github.com/xmldom/xmldom) only. It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/saml2-sso.html)'s SAML 2.0 identity provider.
+It is TypeScript and works from JavaScript, needs no web framework, and depends on [`xml-crypto`](https://github.com/node-saml/xml-crypto), [`@xmldom/xmldom`](https://github.com/xmldom/xmldom), and, optionally, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) (an optional peer dependency pinned to a commit) when a `pep` section is present. It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/saml2-sso.html)'s SAML 2.0 identity provider.
 
 ## Install
 
@@ -31,6 +31,7 @@ The library fetches the identity provider's metadata (when `idpMetadata` is a UR
 - **[Configuration and API reference](reference.md):** every setting, what is checked, the bindings, encryption, errors and the API.
 - **[TypeScript API](api/)** (TypeDoc), generated from the source.
 - **[Setting up iya-sts](configure.md):** registering the application from its metadata, and reading iya-sts's metadata into the library.
+- **[Using the iya-sts Remote PEP](remote-pep.md):** asking iya-sts whether a signed-in person may act on a resource, in `local` or `central` mode.
 - **[Running the demo](demo.md):** a complete application in one container.
 - **[Development and releases](development.md):** tests, CI, branches and versions.
 

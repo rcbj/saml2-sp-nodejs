@@ -115,6 +115,9 @@ describe('the iya-sts trust chain in idpCa', () => {
     copyFileSync(join(repoRoot, 'demo/saml.json'), config);
     copyFileSync(join(fixtures, 'sp.key'), join(demo, 'generated/sp.key'));
     copyFileSync(join(fixtures, 'sp.crt'), join(demo, 'generated/sp.crt'));
+    // The shipped demo names this pair. readConfigFile reads it.
+    copyFileSync(join(fixtures, 'sp.key'), join(demo, 'generated/ssf-client.key'));
+    copyFileSync(join(fixtures, 'sp.crt'), join(demo, 'generated/ssf-client.crt'));
     const raw = JSON.parse(readFileSync(config, 'utf8')) as { idpCa: string };
     assert.equal(raw.idpCa, 'generated/idp-ca.pem');
     const dest = trustPath(raw.idpCa, demo);

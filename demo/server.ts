@@ -10,7 +10,7 @@
 // two tabs can show two people at once and an account that ends never makes another tab show someone else.
 //
 //   GET  /                to the first account's page, or the sign-in buttons when nobody is signed in
-//   GET  /u/<a>/          that account's page; ?tab=events shows its CAEP and RISC events and the stream
+//   GET  /u/<a>/          that account's page; ?tab=events shows its CAEP and RISC events, ?tab=pep policy enforcement
 //   GET  /login           a signed AuthnRequest; ?binding=post|redirect|artifact picks the RESPONSE binding;
 //                         ?add=1 adds another person (ForceAuthn); ?account=<a> signs that person in again
 //                         (ForceAuthn, with their NameID as the Subject hint)
@@ -27,29 +27,65 @@
 //   POST /u/<a>/logout    signs that account out of this application; the others stay
 //   POST /logout          signs every account in this browser out of this application
 //   GET  /healthz         for the container's health check
-//   GET  /live-status     JSON for the live sign-in: signedIn (any local account session), subject, receiver,
-//                         and accepted events as type and jti. No tokens.
+//   GET  /u/<a>/attribute-protected   the PEP, for THAT account: read is permitted when the directory
+//                         attribute attr1 is abc123
+//   GET  /u/<a>/orders/<id>  the PEP, for that account: read is permitted when the sign-in carried an
+//                         AuthnContextClassRef
+//   POST /u/<a>/orders/<id>  the same order, asked as write, which the demo policy denies
+//   GET  /attribute-protected, /orders/<id>  the same, when exactly one account is signed in to this
+//                         browser; with several, a page that asks which (409), never the first one's
+//   GET  /pep-status      JSON: the embedded PEP's status, for a signed-in browser. No secrets.
+//   GET  /live-status     JSON for the live sign-in: signedIn (an account signed in to THIS browser),
+//                         subject (that account's username), receiver, accepted events as type and jti
+//                         (the last 50, every browser's: the demo shows every event to everyone), and the
+//                         PEP when configured.
 //
 // SHARED SIGNALS: with an `ssf` block in the configuration file, and unless `"signals": false`, the demo is
 // also a CAEP and RISC receiver (the library's SignalsReceiver): one poll stream at the identity provider,
-// authenticated by mutual TLS with the service provider's own key pair. An event that revokes a session, or
+// authenticated by mutual TLS with the receiver's own TLS client certificate when the configuration names
+// one (ssf.clientCertificate and ssf.clientKey), and otherwise with the service provider's own key pair.
+// An event that revokes a session, or
 // disables, purges or compromises an account, ENDS the matching local sessions here, and their open tabs are
 // told at once. The index matches a session-revoked event on the assertion's SessionIndex. When that is not
-// the CAEP session id, the receiver matches nobody, and the handler ends this demo's one session and says so.
+// the CAEP session id, the receiver matches nobody, and the handler ends the sessions of the person the
+// event names (their subject, else their email), and nobody else's. An event that names no person ends nothing.
 // `"signals": false` leaves SAML sign-in as it is and does not start the receiver, even when
 // the `ssf` block is present, and does not need a transmitter.
 //
-// Two cookies. `saml_pending` holds the outstanding AuthnRequest ids, HMAC-signed, scoped to the ACS,
-// and SameSite=None: the identity provider's HTTP-POST binding brings the browser back with a CROSS-SITE
-// POST, on which a Lax cookie is not sent. `aset` is the account set, SameSite=Lax, set after the ACS.
+// SEVERAL PEOPLE AT ONCE. Every request is served concurrently by node:http. Nothing about a person is kept
+// in a process-wide "current" variable: a session is found from the browser's own `aset` cookie, and every
+// read-modify-write of the shared maps below happens without an `await` in the middle, so on Node's one
+// thread no other request can interleave with it.
+//
+// ACCOUNT SETS AND SIGN-IN. /login gives the browser's live account set a fresh id before it sends the
+// browser away, so an `aset` value planted earlier no longer reaches the set the person signs in to, and
+// records that id in the sealed pending cookie beside the request id. The ACS merges into that recorded
+// set when it is live; it never renames it, so two tabs of one browser finishing at once both land in it,
+// and it clears only the request it answered. When the ACS request carries an `aset` (the Redirect and
+// Artifact bindings come back with a top-level GET, which sends a Lax cookie) and that set is live but is
+// not the recorded one, the sign-in is refused rather than merged into it or replacing it. No set id
+// ever leads to another one.
+//
+// A browser with no set yet that finishes two sign-ins at the same moment keeps one of them. The first
+// ACS call to place its person creates the set and claims the browser's other outstanding request ids;
+// a call whose pending cookie names a claimed id while that set is live is from the same browser, found
+// no set because the first response has not reached it yet, and creates no session: nothing is tracked,
+// and the tab is told to sign in again. The claim is by AuthnRequest id, which only that browser's sealed
+// cookie carries, so it can never place or drop a sign-in in another browser.
+//
+// Two cookies. `saml_pending` holds the outstanding AuthnRequest ids and the set they started from,
+// HMAC-signed, Path=/ (so /login keeps the ids of other tabs' outstanding requests), and SameSite=None:
+// the identity provider's HTTP-POST binding brings the browser back with a CROSS-SITE POST, on which a Lax
+// cookie is not sent. `aset` is the account set, SameSite=Lax.
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { EVENT, SamlError, ServiceProvider, SignalsReceiver, type ResponseBinding, type SamlLogin, type SignalEvent } from 'saml2-sp-nodejs';
+import { EVENT, MemorySessionIndex, SamlError, ServiceProvider, SignalsReceiver, addSubjectsSetting, statusMap, trackedFrom, usernameOf, type ResponseBinding, type SamlLogin, type SignalEvent } from 'saml2-sp-nodejs';
 import { onPort } from '../scripts/redirects.mjs';
+import { chosenTab, policyPanel, tabs, type Tab } from './sections.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -64,7 +100,8 @@ const FILE = (() => {
   try {
     return JSON.parse(readFileSync(CONFIG, 'utf8')) as {
       signals?: unknown;
-      ssf?: { transmitter?: string; pollIntervalMs?: number };
+      ssf?: { transmitter?: string; pollIntervalMs?: number; addSubjects?: boolean; clientCertificate?: string; clientKey?: string };
+      pep?: Record<string, unknown> | null;
     };
   } catch {
     return {};
@@ -127,8 +164,70 @@ interface Session {
   signals: LoggedEvent[];
 }
 const sessions = new Map<string, Session>();
+/** The receiver's session index, also what a protected page asks `decideSession` with. One index, shared. */
+const tracked = new MemorySessionIndex();
 // Account sets: the browser's `aset` cookie names one; it lists the sessions of the people signed in there.
 const accountSets = new Map<string, string[]>();
+
+/**
+ * Request ids of a browser whose first account set an ACS call created, each with that set: the creating
+ * call's own id and every other id its pending cookie named. An ACS call with no live set whose pending
+ * cookie names one of these while that set is still live is a second sign-in from the same browser that
+ * finished at the same moment, and is not placed. Nothing here is ever used to reach a set. Capped by count.
+ */
+const claimedRequests = new Map<string, string>();
+
+function claim(ids: readonly string[], setId: string): void {
+  for (const id of ids) {
+    claimedRequests.delete(id);
+    claimedRequests.set(id, setId);
+  }
+  while (claimedRequests.size > MAX_SESSIONS) claimedRequests.delete(claimedRequests.keys().next().value!);
+}
+
+/** Whether another sign-in from this browser already created its first account set, still live. */
+function siblingPlaced(ids: readonly string[]): boolean {
+  return ids.some((id) => {
+    const setId = claimedRequests.get(id);
+    return setId !== undefined && accountSets.has(setId);
+  });
+}
+
+/** Moves a live account set to a fresh id; the old id stops working at once. */
+function renewSet(held: string): string {
+  const setId = randomBytes(32).toString('base64url');
+  const members = accountSets.get(held) ?? [];
+  accountSets.set(setId, members);
+  accountSets.delete(held);
+  for (const x of members) {
+    const s = sessions.get(x);
+    if (s) s.setId = setId;
+  }
+  return setId;
+}
+
+/** How long an answered AuthnRequest id is remembered: as long as its pending cookie could be replayed. */
+const ANSWERED_MS = 600_000;
+
+/**
+ * The AuthnRequest ids already answered, each once. The pending cookie lives in the browser, so it cannot
+ * by itself stop a second Response to the same request (or the same cookie replayed): this does, atomically,
+ * because the check and the record happen with no `await` between them.
+ */
+const answeredRequests = new Map<string, number>();
+const MAX_ANSWERED = 20_000;
+
+function firstAnswer(requestId: string): boolean {
+  const now = Date.now();
+  const until = answeredRequests.get(requestId);
+  if (until !== undefined && until > now) return false;
+  if (answeredRequests.size >= MAX_ANSWERED) {
+    for (const [k, v] of answeredRequests) if (v <= now) answeredRequests.delete(k);
+    while (answeredRequests.size >= MAX_ANSWERED) answeredRequests.delete(answeredRequests.keys().next().value!);
+  }
+  answeredRequests.set(requestId, now + ANSWERED_MS);
+  return true;
+}
 
 /** Ends a local session wherever it was: the session, its place in its account set, its tabs. */
 function endSession(sid: string): void {
@@ -164,28 +263,14 @@ const LOG_SIZE = 25;
 let sequence = 0;
 const verificationsAsked = new Map<string, string>(); // state -> the session that asked
 let streamStatus: { status: string; reason?: unknown; at: string } | undefined;
-/** Accepted events for GET /live-status. type and jti only: an event payload can carry a token. */
+/** Accepted events for GET /live-status. type and jti only: an event payload can carry a token. Bounded. */
 const liveEvents: Array<{ type: string; jti: string }> = [];
+const LIVE_EVENTS_MAX = 50;
 
 function noteLive(event: SignalEvent): void {
   if (liveEvents.some((row) => row.type === event.type && row.jti === event.jti)) return;
   liveEvents.push({ type: event.type, jti: event.jti });
-  if (liveEvents.length > 50) liveEvents.splice(0, liveEvents.length - 50);
-}
-
-/** Local account sessions that have not expired. signedIn is true when this is not empty. */
-function openSessions(): Array<[string, Session]> {
-  const now = Date.now();
-  const open: Array<[string, Session]> = [];
-  for (const [sid, session] of sessions) {
-    if (session.expires <= now) {
-      endSession(sid);
-      void receiver?.untrack(sid);
-      continue;
-    }
-    open.push([sid, session]);
-  }
-  return open;
+  if (liveEvents.length > LIVE_EVENTS_MAX) liveEvents.splice(0, liveEvents.length - LIVE_EVENTS_MAX);
 }
 
 function logFor(sid: string, entry: LoggedEvent): void {
@@ -203,6 +288,11 @@ let receiverState = SIGNALS_OFF
   : SSF
     ? 'starting'
     : 'not configured (no ssf block in the configuration file)';
+async function dropTracked(sid: string): Promise<void> {
+  if (receiver) await receiver.untrack(sid);
+  else tracked.remove(sid);
+}
+
 function startReceiver(sp: ServiceProvider): void {
   if (sp.config.signals === false) {
     receiverState = 'not configured (signals are off)';
@@ -211,12 +301,16 @@ function startReceiver(sp: ServiceProvider): void {
   if (!SSF || receiver) return;
   const r = new SignalsReceiver({
     transmitter: SSF.transmitter!,
-    // Mutual TLS with the service provider's own key pair: no secret, nothing to rotate but the key.
+    // The receiver's own TLS client certificate when the configuration names one; otherwise the
+    // service provider's key pair. Either way there is no shared secret.
     tls: {
       ...(sp.config.idpCa ? { ca: sp.config.idpCa } : {}),
-      cert: sp.config.certificate.toString(),
-      key: sp.config.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string,
+      cert: sp.config.ssfClientCertificate ?? sp.config.certificate.toString(),
+      key: sp.config.ssfClientKey ?? sp.config.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string,
     },
+    sessionIndex: tracked,
+    addSubjects: addSubjectsSetting(FILE.ssf),
+    ...(sp.pep() ? { pep: sp.pep() } : {}),
     description: `saml2-sp-nodejs demo (${sp.config.entityId})`,
     ...(SSF.pollIntervalMs ? { pollIntervalMs: SSF.pollIntervalMs } : {}),
     onEndSessions: (ids: string[], event: SignalEvent) => {
@@ -227,19 +321,26 @@ function startReceiver(sp: ServiceProvider): void {
       console.log(`ssf: ${shortType(event.type)} ended ${ids.length} local session(s)`);
     },
   });
-  r.on('*', (event: SignalEvent) => {
+  r.on('*', async (event: SignalEvent) => {
     noteLive(event);
     // The receiver already ended a session whose SessionIndex is this CAEP session id. When it is not,
-    // session-revoked matches nobody. This demo then has one account session, and that is the one to end.
+    // session-revoked matches nobody by session. The sessions to end are then the PERSON's the event names
+    // (by subject, else by email), and never anyone else's; an event that names no person ends nothing.
     if (event.type === EVENT.sessionRevoked && !event.ended) {
-      const open = openSessions();
-      const only = open.length === 1 ? open[0] : undefined;
-      if (only && only[1].login.sessionIndex !== event.subject.idpSession) {
-        const [sid, session] = only;
-        console.log(`ssf: the assertion SessionIndex ${session.login.sessionIndex ?? '(none)'} is not the CAEP session id ${event.subject.idpSession ?? '(none)'}; ending this demo's one session`);
-        endSession(sid);
-        void receiver?.untrack(sid);
-        tell(sid, 'signed-out', { type: shortType(event.type), reason: event.payload.reason_user ?? event.payload.reason_admin ?? event.payload.reason ?? null });
+      const ids = event.subject.person ? await tracked.byPerson(event.subject.person)
+        : event.subject.email ? await tracked.byEmail(event.subject.email) : [];
+      const mine = ids.filter((sid) => sessions.has(sid));
+      if (mine.length) {
+        console.log(`ssf: session-revoked names IdP session ${event.subject.idpSession ?? '(none)'}, which no SessionIndex here matches; ending the ${mine.length} session(s) of the person it names`);
+        for (const sid of mine) {
+          endSession(sid);
+          await dropTracked(sid);
+          tell(sid, 'signed-out', { type: shortType(event.type), reason: event.payload.reason_user ?? event.payload.reason_admin ?? event.payload.reason ?? null });
+        }
+        event.ended = true;
+        event.sessions = mine;
+      } else {
+        console.log(`ssf: session-revoked matched no session here (IdP session ${event.subject.idpSession ?? '(none)'}); nothing ended`);
       }
     }
     const entry: LoggedEvent = {
@@ -280,6 +381,8 @@ function startReceiver(sp: ServiceProvider): void {
 }
 
 const esc = (s: unknown) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+/** The username the assertion carries, else the NameID. The pages and the live status show this, not the subject. */
+const displayName = (login: SamlLogin) => usernameOf(login) || login.nameId;
 const mac = (value: string) => createHmac('sha256', SECRET).update(value).digest('base64url');
 
 function sealed(value: unknown): string {
@@ -331,7 +434,7 @@ function accountsOfSet(setId: string | undefined): Array<{ sid: string; session:
     if (!session) continue;
     if (session.expires <= Date.now()) {
       endSession(sid);
-      void receiver?.untrack(sid);
+      void dropTracked(sid);
       continue;
     }
     out.push({ sid, session });
@@ -360,12 +463,14 @@ function send(res: ServerResponse, status: number, body: string | Buffer, header
   res.end(body);
 }
 
-function page(title: string, body: string): string {
+/** A page. `base` is the account the page is about (`/u/<a>`), so its links decide for that account. */
+function page(title: string, body: string, base = ''): string {
   return `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)}</title><link rel="stylesheet" href="/styles.css"></head>
-<body><header><a href="/">saml2-sp-nodejs demo</a></header><main>
+<body><header><a href="/">saml2-sp-nodejs demo</a>
+<nav><a href="${esc(base)}/attribute-protected">Attribute-protected</a> · <a href="${esc(base)}/orders/42">Order 42</a></nav></header><main>
 ${body}
 </main><footer>A traditional web application signing in with SAML 2.0 through <a href="https://www.npmjs.com/package/saml2-sp-nodejs">saml2-sp-nodejs</a>.</footer></body>
 </html>
@@ -374,14 +479,6 @@ ${body}
 
 const BINDINGS: ResponseBinding[] = ['post', 'redirect', 'artifact'];
 const BINDING_LABEL: Record<ResponseBinding, string> = { post: 'HTTP-POST', redirect: 'HTTP-Redirect', artifact: 'HTTP-Artifact' };
-
-type Tab = 'identity' | 'events';
-
-function tabs(base: string, active: Tab, count = 0): string {
-  const tab = (id: Tab, label: string) =>
-    `<a class="page-tab" role="tab" href="${base}/?tab=${id}" aria-selected="${id === active}"${id === active ? ' aria-current="page"' : ''}>${label}</a>`;
-  return `<nav class="page-tabs" role="tablist" aria-label="Sections">${tab('identity', 'Identity')}${tab('events', `CAEP &amp; RISC events <span class="count" id="signal-count">${count || ''}</span>`)}</nav>`;
-}
 
 function member(value: unknown): string {
   if (value === null || value === undefined) return '';
@@ -408,7 +505,7 @@ function logItem(e: LoggedEvent): string {
 </li>`;
 }
 
-function eventsPanel(base: string, session: Session, notice?: string): string {
+function eventsPanel(base: string, session: Session, notice?: string, sp?: ServiceProvider): string {
   const stream = receiver?.stream;
   const delivered = (stream?.events_delivered ?? []) as string[];
   const lastId = session.signals[0]?.id ?? 0;
@@ -419,7 +516,7 @@ ${notice ? `<p class="notice">${esc(notice)}</p>` : ''}
 <tr><th>Receiver</th><td>${esc(receiverState)}</td></tr>
 <tr><th>Stream status</th><td id="stream-status">${esc(streamStatus ? `${streamStatus.status} (${streamStatus.at})` : 'enabled')}</td></tr>
 ${stream ? `<tr><th>Stream</th><td>${esc(stream.stream_id)}<br><small>poll delivery (RFC 8936) at ${esc(stream.delivery?.endpoint_url)}</small></td></tr>
-<tr><th>Authentication</th><td>mutual TLS with this service provider's own certificate</td></tr>
+<tr><th>Authentication</th><td>${sp?.config.ssfClientCertificate ? "mutual TLS with the receiver's own TLS client certificate" : "mutual TLS with this service provider's own certificate"}</td></tr>
 <tr><th>Delivers</th><td>${delivered.map((t) => `<span class="badge ${familyOf(t).toLowerCase()}">${familyOf(t)}</span> ${esc(shortType(t))}`).join('<br>') || '(nothing yet)'}</td></tr>` : ''}
 <tr><th>Ends this session on</th><td>session-revoked, account-disabled, account-purged, credential-compromise, sessions-revoked</td></tr>
 </table>
@@ -437,13 +534,26 @@ ${stream ? `<form method="post" action="${base}/signals/verify" class="inline" i
 /** The browser's accounts: switch between them, add another, sign one or all out. */
 function accountBar(accounts: Array<{ session: Session }>, current: Session): string {
   const items = accounts.map(({ session: a }) => a === current
-    ? `<li aria-current="true"><strong>${esc(a.login.nameId)}</strong></li>`
-    : `<li><a href="/u/${esc(a.account)}/">${esc(a.login.nameId)}</a></li>`).join('');
+    ? `<li aria-current="true"><strong>${esc(displayName(a.login))}</strong></li>`
+    : `<li><a href="/u/${esc(a.account)}/">${esc(displayName(a.login))}</a></li>`).join('');
   return `<nav class="accounts" aria-label="Accounts in this browser">
 <span class="accounts-label">Signed in here:</span> <ul>${items}</ul>
 <a class="button small" href="/login?add=1">Add another account</a>
 ${accounts.length > 1 ? '<form method="post" action="/logout" class="inline"><button type="submit" class="secondary small">Sign out of all accounts</button></form>' : ''}
 </nav>`;
+}
+
+/** The same map GET /live-status puts under pep, or nothing when no PEP is configured. */
+function pepForPage(sp: ServiceProvider | undefined): unknown {
+  if (!(FILE.pep && typeof FILE.pep === 'object')) return undefined;
+  if (!sp) return { error: 'the service provider is not configured' };
+  try {
+    const pep = sp.pep();
+    return pep ? statusMap(pep) : undefined;
+  } catch (err) {
+    console.warn(`pep status: ${err instanceof Error ? err.message : String(err)}`);
+    return { error: 'status could not be read' };
+  }
 }
 
 function home(session: Session | undefined, sp: ServiceProvider | undefined, problem?: string, tab: Tab = 'identity', notice?: string,
@@ -464,15 +574,16 @@ function home(session: Session | undefined, sp: ServiceProvider | undefined, pro
 <h2>Attributes</h2>
 ${rows ? `<table class="facts">${rows}</table>` : '<p>The identity provider released no attributes.</p>'}`;
     const count = session.signals.length;
-    return page('Signed in', `<h1>Signed in as ${esc(l.nameId)}</h1>
+    const panel = tab === 'events' ? eventsPanel(base, session, notice, sp) : tab === 'pep' ? policyPanel(pepForPage(sp)) : identity;
+    return page('Signed in', `<h1>Signed in as ${esc(displayName(l))}</h1>
 ${accountBar(accounts, session)}
 ${gone ? `<p class="notice">${esc(gone)}</p>` : ''}
 ${tabs(base, tab, count)}
 <p id="signal-banner" class="problem" hidden></p>
 <p id="signal-toast" class="notice" hidden></p>
-<div role="tabpanel" id="panel" data-base="${base}" data-tab="${tab}" data-last-id="${session.signals[0]?.id ?? 0}">${tab === 'events' ? eventsPanel(base, session, notice) : identity}</div>
+<div role="tabpanel" id="panel" data-base="${base}" data-tab="${tab}" data-last-id="${session.signals[0]?.id ?? 0}">${panel}</div>
 <form method="post" action="${base}/logout" class="inline"><button type="submit">Sign out of this account</button></form>
-<script src="/app.js"></script>`);
+<script src="/app.js"></script>`, base);
   }
   const requestBinding = sp ? (sp.config.requestBinding === 'post' ? 'HTTP-POST' : 'HTTP-Redirect') : '(configuration not loaded)';
   const buttons = BINDINGS.map((b) => `<a class="button${b === sp?.config.responseBinding ? ' primary' : ''}" href="/login?binding=${b}">Sign in — response by ${BINDING_LABEL[b]}</a>`).join('\n');
@@ -505,9 +616,10 @@ function readBody(req: IncomingMessage): Promise<string> {
 interface Pending {
   ids: string[];
   /**
-   * The browser's account set when the sign-in began. The ACS cannot read the `aset` cookie itself: the
-   * HTTP-POST binding brings the browser back with a CROSS-SITE POST, on which a SameSite=Lax cookie is not
-   * sent. This cookie is SameSite=None, scoped to the ACS, and sealed, so it carries the set across.
+   * The browser's account set, given a fresh id when the sign-in began (or made by an ACS call of this
+   * browser since). The ACS cannot always read the `aset` cookie itself: the HTTP-POST binding brings the
+   * browser back with a CROSS-SITE POST, on which a SameSite=Lax cookie is not sent. This cookie is
+   * SameSite=None and sealed, and the set was recorded beside this browser's own request ids.
    */
   set?: string;
 }
@@ -518,13 +630,23 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
 
   if (url.pathname === '/healthz') return send(res, 200, 'ok', { 'content-type': 'text/plain' });
   if (url.pathname === '/live-status' && method === 'GET') {
-    const open = openSessions();
-    return send(res, 200, JSON.stringify({
-      signedIn: open.length > 0,
-      subject: open[0]?.[1].login.nameId ?? null,
+    // About THIS browser: its own accounts, never another browser's.
+    const mine = accountsOf(req);
+    const body: Record<string, unknown> = {
+      signedIn: mine.length > 0,
+      subject: mine[0] ? displayName(mine[0].session.login) : null,
       receiver: receiverState,
       events: liveEvents.map((row) => ({ type: row.type, jti: row.jti })),
-    }), { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    };
+    if (FILE.pep && typeof FILE.pep === 'object') {
+      try {
+        const sp = await serviceProvider();
+        body.pep = sp.pep() ? statusMap(sp.pep()!) : null;
+      } catch {
+        body.pep = { error: 'the service provider is not configured' };
+      }
+    }
+    return send(res, 200, JSON.stringify(body), { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
   }
   if (url.pathname === '/styles.css') return send(res, 200, STYLES, { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'max-age=300' });
   if (url.pathname === '/app.js') return send(res, 200, APP_JS, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'max-age=300' });
@@ -578,7 +700,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (url.pathname === '/' && method === 'GET') {
     const first = accountsOf(req)[0];
     if (first) {
-      res.writeHead(303, { location: `/u/${first.session.account}/${url.searchParams.get('gone') ? '?gone=1' : ''}`, 'cache-control': 'no-store' });
+      const carried = url.searchParams.get('gone') ? '?gone=1' : url.searchParams.get('again') ? '?again=1' : '';
+      res.writeHead(303, { location: `/u/${first.session.account}/${carried}`, 'cache-control': 'no-store' });
       res.end();
       return;
     }
@@ -593,11 +716,12 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     } catch (err) {
       problem = `The service provider is not configured yet: ${(err as Error).message}. Run the setup script (npm run configure-iya-sts).`;
     }
-    const tab = url.searchParams.get('tab') === 'events' ? 'events' : 'identity';
+    const tab = chosenTab(url.searchParams.get('tab'));
     const notice = url.searchParams.get('verify') === 'sent'
-      ? 'Verification event requested; it shows in the log within a few seconds.'
+      ? 'Asked for a verification event; it shows in the log within a few seconds.'
       : url.searchParams.get('verify') === 'failed' ? 'The identity provider refused the verification request; see the demo\'s log.' : undefined;
-    const gone = url.searchParams.get('gone') ? 'The account you opened is no longer signed in here.' : undefined;
+    const gone = url.searchParams.get('gone') ? 'The account you opened is no longer signed in here.'
+      : url.searchParams.get('again') ? 'Another sign-in in this browser finished at the same moment, and this one was not kept. Sign in again to add that person.' : undefined;
     return send(res, 200, home(session, sp, gone && !session ? gone : problem, tab, notice, accountsOf(req), gone), session ? {
       'content-security-policy': "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
     } : {});
@@ -625,9 +749,15 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       ...(again ? { subjectHint: again.session.login.nameId, ...(again.session.login.nameIdFormat ? { subjectHintFormat: again.session.login.nameIdFormat } : {}) } : {}),
     });
     // Keep the last few outstanding ids, so two tabs signing in at once both succeed.
-    const before = unseal<Pending>(cookies(req).saml_pending)?.ids ?? [];
+    const before = (unseal<Pending>(cookies(req).saml_pending)?.ids ?? []).filter((id) => !answeredRequests.has(id));
     const setNow = cookies(req).aset;
-    const pending = cookie('saml_pending', sealed({ ids: [request.id, ...before].slice(0, 3), ...(setNow && accountSets.has(setNow) ? { set: setNow } : {}) }), { path: new URL(sp.config.acsUrl).pathname, maxAge: 600, sameSite: 'None' });
+    // The browser's live set gets a fresh id before anyone signs in to it (see ACCOUNT SETS above).
+    const set = setNow && accountSets.has(setNow) ? renewSet(setNow) : undefined;
+    const pending = [cookie('saml_pending', sealed({ ids: [request.id, ...before].slice(0, 3), ...(set ? { set } : {}) }), { maxAge: 600, sameSite: 'None' })];
+    if (set) {
+      const longest = Math.max(...(accountSets.get(set) ?? []).map((x) => sessions.get(x)?.expires ?? 0));
+      pending.push(cookie('aset', set, { maxAge: Math.max(0, Math.floor((longest - Date.now()) / 1000)) }));
+    }
     if (request.binding === 'redirect') {
       res.writeHead(302, { location: request.url, 'set-cookie': pending, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
       res.end();
@@ -644,47 +774,77 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     const sp = await serviceProvider();
     const body = method === 'POST' ? await readBody(req) : undefined;
     const pending = unseal<Pending>(cookies(req).saml_pending);
-    const clearPending = cookie('saml_pending', '', { path: new URL(sp.config.acsUrl).pathname, maxAge: 0, sameSite: 'None' });
+    const clearPending = cookie('saml_pending', '', { maxAge: 0, sameSite: 'None' });
     try {
       const login = await sp.acs({ method, url: req.url ?? '/', body }, { requestId: pending?.ids });
+      // Each AuthnRequest is answered once. The library has checked that InResponseTo is one this browser
+      // has outstanding; this records it as answered, so a second Response to it (or a replayed cookie)
+      // is refused even when it carries another assertion.
+      if (!login.inResponseTo || !firstAnswer(login.inResponseTo)) {
+        throw new SamlError('replay', `the request ${login.inResponseTo ?? '(none)'} has already been answered`);
+      }
+      // From here to `sessions.set` there is no `await`: two callbacks finishing at once cannot both read
+      // the sets and each write back a copy without the other's person.
+      const ids = pending?.ids ?? [];
+      const still = () => ids.filter((id) => !answeredRequests.has(id));
+      const pendingWith = (set: string | undefined) => still().length
+        ? cookie('saml_pending', sealed({ ids: still(), ...(set ? { set } : {}) }), { maxAge: 600, sameSite: 'None' })
+        : clearPending;
+      // The set this sign-in started from, while it is live. Only this browser's sealed cookie carries it,
+      // beside the request id the Response answered.
+      const live = pending?.set && accountSets.has(pending.set) ? pending.set : undefined;
+      const setNow = cookies(req).aset;
+      if (!live && siblingPlaced(ids)) {
+        // Another sign-in from this browser created its first set a moment ago and this call did not see
+        // it yet. The browser keeps that one; this person is not signed in here.
+        console.log(`sign-in of ${displayName(login)} not kept: another sign-in in the same browser finished at the same moment`);
+        res.writeHead(303, { location: '/?again=1', 'set-cookie': pendingWith(pending?.set), 'cache-control': 'no-store' });
+        res.end();
+        return;
+      }
+      if (setNow && setNow !== live && accountSets.has(setNow)) {
+        // The browser holds a live set this sign-in did not start from: planted, or changed by a sign-in
+        // started at the same moment. It is neither joined nor replaced.
+        throw new SamlError('validation', 'this browser\'s accounts changed while the sign-in was under way; start it again');
+      }
       if (sessions.size >= MAX_SESSIONS) {
         for (const [k, s] of sessions) if (s.expires <= Date.now()) sessions.delete(k);
       }
       if (sessions.size >= MAX_SESSIONS) throw new Error('too many sessions');
       const sid = randomBytes(32).toString('base64url');
       const until = Math.min(Date.now() + SESSION_MS, login.sessionNotOnOrAfter?.getTime() ?? Infinity);
-      // Into this browser's account set. A person already in it is signed in again in their own place
-      // (same account id, so their tabs keep their URL); anyone else is added. The set gets a NEW id at
-      // every sign-in, so a set id seen before a sign-in names nothing after it.
-      const oldSetId = pending?.set ?? cookies(req).aset;
-      const accounts = accountsOfSet(oldSetId);
+      // Into the set: a person already in it is signed in again in their own place (same account id, so
+      // their tabs keep their URL); anyone else is added. A browser's first set claims its other requests.
+      const setId = live ?? randomBytes(32).toString('base64url');
+      if (!live) claim(ids, setId);
+      const accounts = accountsOfSet(live);
       const existing = accounts.find((a) => samePerson(a.session.login, login));
       const account = existing?.session.account ?? randomBytes(9).toString('base64url');
-      if (existing) {
-        endSession(existing.sid);
-        await receiver?.untrack(existing.sid);
-        tell(existing.sid, 'replaced', {});
-      }
-      const setId = randomBytes(32).toString('base64url');
       const order = accounts.map((a) => (a.sid === existing?.sid ? sid : a.sid));
       if (!existing) order.push(sid);
-      if (oldSetId) accountSets.delete(oldSetId);
+      if (existing) sessions.delete(existing.sid);
       accountSets.set(setId, order);
-      for (const x of order) {
-        const s = x === sid ? undefined : sessions.get(x);
-        if (s) s.setId = setId;
-      }
       sessions.set(sid, { login, expires: until, signals: [], setId, account });
-      await receiver?.track(sid, login, new Date(until));
-      console.log(`signed in ${login.nameId} by ${login.binding} (assertion ${login.assertionId}); ${order.length} account(s) in this browser`);
+      if (existing) {
+        await dropTracked(existing.sid);
+        tell(existing.sid, 'replaced', {});
+      }
+      if (receiver) await receiver.track(sid, login, new Date(until));
+      else tracked.add(trackedFrom(sid, login, { expiresAt: new Date(until) }));
+      console.log(`signed in ${displayName(login)} by ${login.binding} (assertion ${login.assertionId}); ${order.length} account(s) in this browser`);
       const longest = Math.max(...order.map((x) => sessions.get(x)?.expires ?? 0));
-      res.writeHead(303, { location: `/u/${account}/`, 'set-cookie': [clearPending, cookie('aset', setId, { maxAge: Math.floor((longest - Date.now()) / 1000) })], 'cache-control': 'no-store' });
+      // Only the answered request leaves the pending cookie: another tab's sign-in, still outstanding, can
+      // still finish after this response is applied.
+      const nextPending = pendingWith(setId);
+      res.writeHead(303, { location: `/u/${account}/`, 'set-cookie': [nextPending, cookie('aset', setId, { maxAge: Math.floor((longest - Date.now()) / 1000) })], 'cache-control': 'no-store' });
       res.end();
     } catch (err) {
       const what = err instanceof SamlError ? `${err.code}: ${err.message}` : (err as Error).message;
       console.warn(`sign-in refused: ${what}`);
       // A demo shows the reason; a production application logs it and shows only that sign-in failed.
-      send(res, 400, page('Sign-in failed', `<h1>Sign-in failed</h1><p class="problem">${esc(what)}</p><p><a href="/">Start again</a></p>`), { 'set-cookie': clearPending });
+      // The pending cookie is left as it is: a failed or replayed Response must not cancel the sign-in
+      // another tab still has outstanding.
+      send(res, 400, page('Sign-in failed', `<h1>Sign-in failed</h1><p class="problem">${esc(what)}</p><p><a href="/">Start again</a></p>`));
     }
     return;
   }
@@ -720,7 +880,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
 
   if (here && sub === '/logout' && method === 'POST') {
     endSession(here.sid);
-    await receiver?.untrack(here.sid);
+    await dropTracked(here.sid);
     tell(here.sid, 'signed-out', {});
     res.writeHead(303, { location: '/', 'cache-control': 'no-store' });
     res.end();
@@ -730,7 +890,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (url.pathname === '/logout' && method === 'POST') {
     for (const { sid } of accountsOf(req)) {
       endSession(sid);
-      await receiver?.untrack(sid);
+      await dropTracked(sid);
       tell(sid, 'signed-out', {});
     }
     res.writeHead(303, { location: '/', 'set-cookie': cookie('aset', '', { maxAge: 0 }), 'cache-control': 'no-store' });
@@ -738,7 +898,94 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     return;
   }
 
+  // The protected pages decide for the account in the URL. Without one they decide only when exactly one
+  // account is signed in here: with several, which one is meant is the tab's to say, not the first one's.
+  if (here && sub && (sub === '/attribute-protected' || orderId(sub))) {
+    await protect(res, here, sub, method);
+    return;
+  }
+  if (url.pathname === '/attribute-protected' || orderId(url.pathname)) {
+    const held = accountsOf(req);
+    if (held.length > 1) {
+      const links = held.map(({ session: a }) => `<li><a href="/u/${esc(a.account)}${esc(url.pathname)}">${esc(displayName(a.login))}</a></li>`).join('');
+      send(res, 409, page('Which account?', `<h1>Which account?</h1><p>Several people are signed in to this browser. Open this page as one of them:</p><ul>${links}</ul>`));
+      return;
+    }
+    await protect(res, held[0], url.pathname, method);
+    return;
+  }
+
+  if (url.pathname === '/pep-status' && method === 'GET') {
+    await pepStatus(req, res);
+    return;
+  }
+
   send(res, 404, page('Not found', '<h1>Not found</h1>'));
+}
+
+/** The order id of `/orders/<id>`, or undefined when the path is not one order. */
+function orderId(path: string): string | undefined {
+  if (!path.startsWith('/orders/')) return undefined;
+  const id = path.slice('/orders/'.length);
+  if (!id || id.includes('/')) return undefined;
+  return id;
+}
+
+/**
+ * A page the embedded PEP protects, for the account `held` (the one in the URL). No sign-in is 401. A Deny, an Unavailable decision, or no
+ * service provider to ask is 403. A permit is the decision's status, which is 200.
+ */
+async function protect(res: ServerResponse, held: { sid: string; session: Session } | undefined, path: string, method: string): Promise<void> {
+  if (!held) {
+    send(res, 401, page('Sign in', '<h1>Sign in first</h1><p><a href="/login">Sign in</a></p>'));
+    return;
+  }
+  let sp: ServiceProvider;
+  try {
+    sp = await serviceProvider();
+  } catch (err) {
+    send(res, 403, page('Forbidden', `<h1>Not allowed</h1><p class="problem">No decision could be asked for: the service provider is not configured: ${esc((err as Error).message)}</p>`));
+    return;
+  }
+  const attribute = path === '/attribute-protected';
+  const action = attribute || method === 'GET' ? 'read' : 'write';
+  const type = attribute ? 'attribute-protected' : 'order';
+  const id = attribute ? 'attr1' : orderId(path)!;
+  const decision = await sp.decideSession(tracked, held.sid, held.session.login, { action, resourceType: type, resourceId: id });
+  const note = '<p><small>The demo application\'s policy permits <code>read</code> on <code>attribute-protected</code> when your directory attribute <code>attr1</code> is <code>abc123</code>. The PEP asked iya-sts\'s PIP for it: it is not in your SAML assertion.</small></p>';
+  const kind = decision.kind;
+  const base = `/u/${held.session.account}`;
+  const who = `<p><small>Decided for ${esc(displayName(held.session.login))}, the account this page is for.</small></p>`;
+  let html: string;
+  if (kind === 'Permit') {
+    html = attribute
+      ? page('Attribute-protected', `<h1>Allowed</h1><p class="notice">The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>${who}${note}`, base)
+      : page('Order', `<h1>Order ${esc(id)}</h1><p>The PEP permitted <code>${esc(action)}</code>.</p>${who}`, base);
+  } else if (kind === 'Deny') {
+    const said = attribute
+      ? `The PEP denied it: ${esc(decision.why)}`
+      : `The PEP denied <code>${esc(action)}</code> on order ${esc(id)}.`;
+    html = page('Forbidden', `<h1>Not allowed</h1><p class="problem">${said}</p>${who}${attribute ? note : ''}`, base);
+  } else {
+    html = page('Forbidden', `<h1>No decision</h1><p class="problem">The PEP could not decide: ${esc(decision.why)}</p>${who}${attribute ? note : ''}`, base);
+  }
+  send(res, decision.httpStatus(), html);
+}
+
+async function pepStatus(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const json = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
+  if (!accountsOf(req)[0]) {
+    send(res, 401, JSON.stringify({ signedIn: false }), json);
+    return;
+  }
+  let pep: unknown = null;
+  try {
+    const sp = await serviceProvider();
+    if (sp.pep()) pep = statusMap(sp.pep()!);
+  } catch {
+    pep = { error: 'the service provider is not configured' };
+  }
+  send(res, 200, JSON.stringify({ pep }), json);
 }
 
 const server = http.createServer((req, res) => {
@@ -756,5 +1003,5 @@ try {
   console.warn(`cannot read ${CONFIG}: ${(err as Error).message}`);
 }
 
-server.listen(PORT, () => console.log(`saml2-sp-nodejs demo on port ${PORT}, configuration ${CONFIG}`));
+server.listen(PORT, () => console.log(`saml2-sp-nodejs demo on port ${(server.address() as { port: number }).port}, configuration ${CONFIG}`));
 for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => server.close(() => process.exit(0)));

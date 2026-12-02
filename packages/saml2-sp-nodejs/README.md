@@ -1,6 +1,6 @@
 # saml2-sp-nodejs
 
-A **SAML 2.0 service provider** for server-side Node.js applications: signed AuthnRequests, and Responses received on **HTTP-POST**, **HTTP-Redirect** or **HTTP-Artifact**, validated strictly, with encrypted assertions decrypted. Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 22.12+). Two runtime dependencies: [`xml-crypto`](https://github.com/node-saml/xml-crypto) and [`@xmldom/xmldom`](https://github.com/xmldom/xmldom). Everything else is `node:crypto`, `node:zlib` and `node:https`.
+A **SAML 2.0 service provider** for server-side Node.js applications: signed AuthnRequests, and Responses received on **HTTP-POST**, **HTTP-Redirect** or **HTTP-Artifact**, validated strictly, with encrypted assertions decrypted. Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 22.12+). Runtime dependencies: [`xml-crypto`](https://github.com/node-saml/xml-crypto), [`@xmldom/xmldom`](https://github.com/xmldom/xmldom), and, optionally, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs): an optional peer dependency pinned to a commit, which you install to enable the embedded PEP and which is loaded only when a `pep` section is present (without it a `pep` section is refused). Everything else is `node:crypto`, `node:zlib` and `node:https`.
 
 **Documentation:** <https://rcbj.github.io/saml2-sp-nodejs/> (guide, Shared Signals handlers, API reference)
 
@@ -68,6 +68,9 @@ const { ServiceProvider } = await import('saml2-sp-nodejs');   // or require('sa
 | `clockSkewSeconds` | `60` | How far the two clocks may disagree. |
 | `allowUnsolicited` | `false` | Accept a Response no request asked for (identity-provider-initiated sign-in). |
 | `signals` | `true` | CAEP and RISC. `"signals": false` turns them off: the service provider still signs in, and the application does not start a receiver or contact a transmitter. |
+| `pep` | absent | An embedded PEP. Off unless this object is present. `name` and `assertionKey` are required; `mode` defaults to `local`. [Using the iya-sts Remote PEP](https://rcbj.github.io/saml2-sp-nodejs/remote-pep.html). |
+| `ssf.clientCertificate`, `ssf.clientKey` | — | The receiver's TLS client identity. Give both, or neither to present the SP key pair. A PEM or a path relative to the configuration file. The key is PKCS#8. |
+| `ssf.addSubjects` | `true` | Queue Add Subject on `track` and Remove Subject when the last local session for that person ends. The application's opaque subject is added too, when the PEP wants policy events, and is never removed. |
 
 `ServiceProvider.create(config, { baseDir })` takes the same members as an object.
 
@@ -109,9 +112,11 @@ import { EVENT, ServiceProvider, SignalsReceiver } from 'saml2-sp-nodejs';
 const sp = await ServiceProvider.fromFile('saml.json');
 const signals = new SignalsReceiver({
   transmitter: 'https://idp.example.com',
-  // Mutual TLS with the SP's own key pair: no token, no secret.
-  tls: { ca: sp.config.idpCa, cert: sp.config.certificate.toString(),
-         key: sp.config.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string },
+  // Mutual TLS. Prefer the receiver's own certificate (ssf.clientCertificate / ssf.clientKey).
+  // Without that pair, present the SP key pair. No token, no secret.
+  tls: { ca: sp.config.idpCa,
+         cert: sp.config.ssfClientCertificate ?? sp.config.certificate.toString(),
+         key: sp.config.ssfClientKey ?? sp.config.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string },
   onEndSessions: (localIds, event) => { for (const id of localIds) sessionStore.destroy(id); },
 });
 signals.on(EVENT.credentialChange, (event) => console.log('credential changed:', event.payload.credential_type));
@@ -136,6 +141,24 @@ await signals.untrack(session.id);
 - **Several processes.** The default `MemorySessionIndex` is one process's memory. Give every process the same `sessionIndex` (a table, Redis), and run the receiver in one of them, so an event ends sessions wherever they were created.
 - **Authentication.** Use `tls.cert`/`tls.key` (mutual TLS), or `headers()` to supply an `authorization` header for a transmitter that wants a token.
 
+## Concurrency: what may be shared
+
+A web application serves many people at once. On Node that means many requests interleaving at every `await` on one thread (and, with `worker_threads` or a cluster, several of those). This is the contract:
+
+| Object | Share it? |
+|---|---|
+| `ServiceProvider` | **Yes: one per application**, built once before the server listens, used by every request. Its configuration is fixed when it is built; a metadata refresh replaces the identity provider's description in one assignment. |
+| `MemoryReplayCache` (the default) | Yes. `checkAndRecord` runs with no `await` inside, so two callbacks with one assertion can never both be accepted. It is one process's memory: with several processes, give every one the same `ReplayCache`, whose `checkAndRecord` must be atomic (an `INSERT` on a unique key, Redis `SET NX`). |
+| `request.id` from `login()` | **No: per browser.** Keep it with that browser (a sealed cookie, a session row), never in a process-wide variable, and pass it back as `requestId` at the ACS. The library checks the Response answers one of them; mark each one answered once, so a second Response to the same request is refused. |
+| `SamlLogin` | No: one person's sign-in. It belongs in that person's session. |
+| `MemorySessionIndex` | Yes, within one process. Concurrent `add`, `remove`, `take` and lookups are safe; several processes need one shared `SessionIndex`. |
+| `SignalsReceiver` | Yes: **one per application**, in one process. `start()` is re-entrant (concurrent calls share one start, and a running receiver is not started twice). `stop()` ends the poll loop even while a poll is in flight, and wins over a `start()` still in progress. `pollOnce()` joins a poll in flight. `track()` and `untrack()` may run concurrently: Remove Subject asks the session index again when it is sent, so a sign-out racing a new sign-in of the same person never unsubscribes someone who is still signed in. Its coordination is per process; run it in one process and give every process the same `sessionIndex`. |
+| `sp.pep()` (the embedded PEP) | Yes: `decide` is safe from concurrent requests, each with its own subject. |
+
+None of these objects may be passed between `worker_threads`: build one in each worker that needs it.
+
+The test suite holds this: `test/concurrency.test.ts` (many sign-ins at once, one Response accepted once, the stores under concurrent use, the receiver's start, stop and subjects), and the demo's `demo/test/concurrency.test.ts` (many browsers at once through the demo).
+
 ## Errors
 
 Every failure is a `SamlError` with a `code`: `config`, `metadata`, `binding`, `xml`, `signature`, `status`, `validation`, `replay`, `artifact`, `decryption` or `ssf` (the Shared Signals transmitter or stream). A `status` error carries the identity provider's `status` (`code`, `subCode`, `message`). Log the message; tell the person only that sign-in failed.
@@ -159,6 +182,10 @@ npx saml2-sp-nodejs metadata --config saml.json --out sp-metadata.xml
 | `sp.acs({ method, url, body? }, { requestId? })` | Validate the Response; resolves to a `SamlLogin`. `body` is the raw form text or a parsed object. |
 | `sp.metadata()` | This service provider's metadata. |
 | `sp.refreshMetadata()` | Read the IdP metadata again (a key rollover). |
+| `await sp.decide(login, access)` | One access for a validated sign-in. 200 only for a Permit; a Deny and Unavailable are 403. Does not throw. |
+| `await sp.decideSession(sessions, localId, login, access)` | The same, after the session index. An untracked or expired session is a Deny and the engine is not asked. |
+| `sp.pep()` | The embedded PEP, once a `pep` section has been started. |
+| `usernameOf(login)` | The username attribute, else undefined. The PEP's subject id uses it, then the NameID. |
 | `sp.idp`, `sp.config` | What was read. |
 | `MemoryReplayCache`, `ReplayCache` | The default replay cache, and the interface for a shared one (`checkAndRecord(id, expiresAt)`). |
 | `postFormHtml(action, fields, { nonce? })` | The auto-posting form page. |

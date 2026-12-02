@@ -32,7 +32,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test test/*.test.ts",
+    "test": "tsc -p tsconfig.check.json && node --test test/*.test.ts",
     "prepack": "npm run build"
   },
   "keywords": [
@@ -54,8 +54,17 @@
     "@xmldom/xmldom": "^0.9.12",
     "xml-crypto": "^6.4.0"
   },
+  "peerDependencies": {
+    "iya-pep": "github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2"
+  },
+  "peerDependenciesMeta": {
+    "iya-pep": {
+      "optional": true
+    }
+  },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
+    "iya-pep": "github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2",
     "typescript": "7.0.2"
   },
   "author": "Iya CyberSecurity Solutions, LLC",

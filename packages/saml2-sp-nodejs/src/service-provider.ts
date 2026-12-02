@@ -21,6 +21,7 @@ import { SamlError } from './errors.ts';
 import { send, type BackChannelOptions } from './http.ts';
 import { readIdpMetadata, writeSpMetadata, type IdpMetadata } from './metadata.ts';
 import { MemoryReplayCache, type ReplayCache } from './replay.ts';
+import { buildPep, deny, engineAccess, engineSubject, loadDecision, subjectOf, unavailable, type AccessRequest, type Decision, type PepEngine, type PepHandle } from './pep/saml-pep.ts';
 import { validateResponse, type SamlLogin } from './response.ts';
 import { signEnveloped } from './signature.ts';
 import { BINDING, NS, escapeXml, newId, parseXml } from './xml.ts';
@@ -84,6 +85,8 @@ export class ServiceProvider {
   readonly config: ResolvedConfig;
   #idp: IdpMetadata | undefined;
   readonly #replayCache: ReplayCache;
+  #pep: PepHandle | undefined;
+  #engine: PepEngine | undefined;
 
   constructor(config: ResolvedConfig, idp: IdpMetadata | undefined, options: ServiceProviderOptions = {}) {
     this.config = config;
@@ -95,6 +98,7 @@ export class ServiceProvider {
   static async create(config: SamlConfig, options: ServiceProviderOptions & { baseDir?: string } = {}): Promise<ServiceProvider> {
     const sp = new ServiceProvider(resolveConfig(config, options.baseDir), undefined, options);
     await sp.refreshMetadata();
+    await sp.startPep();
     return sp;
   }
 
@@ -102,7 +106,57 @@ export class ServiceProvider {
   static async fromFile(path: string, overrides: Partial<SamlConfig> = {}, options: ServiceProviderOptions = {}): Promise<ServiceProvider> {
     const sp = new ServiceProvider(readConfigFile(path, overrides), undefined, options);
     await sp.refreshMetadata();
+    await sp.startPep();
     return sp;
+  }
+
+  /**
+   * Builds and starts the embedded PEP once the identity provider's entityID (the `pdpUrl` default)
+   * is known. An unreachable service is retried on the PEP's own schedule. The constructor does not do this.
+   */
+  async startPep(): Promise<void> {
+    if (!this.config.pep) return;
+    const built = await buildPep(this.config.pep, this.#idp?.entityId ?? '', this.config.entityId, this.config.privateKeyPem, this.config.ssfClientKey);
+    this.#pep = built.pep;
+    this.#engine = built.engine;
+    try {
+      await this.#pep.start();
+    } catch (err) {
+      if (err instanceof SamlError) throw err;
+      const detail = err && typeof err === 'object' && typeof (err as { detail?: unknown }).detail === 'function'
+        ? String((err as { detail: () => string }).detail())
+        : (err as Error).message;
+      throw new SamlError('config', detail, { cause: err });
+    }
+  }
+
+  /** The embedded PEP, when the configuration has a `pep` section and it has been started. */
+  pep(): PepHandle | undefined {
+    return this.#pep;
+  }
+
+  /**
+   * Decides one access for a validated sign-in. With no `pep` section the answer is Unavailable:
+   * nothing here permits by default. Resolves, because the engine's decision is asynchronous.
+   */
+  async decide(login: SamlLogin, access: AccessRequest): Promise<Decision> {
+    if (!this.#pep || !this.#engine) {
+      await loadDecision();
+      return unavailable('no pep section is configured');
+    }
+    return this.#pep.decide(engineSubject(this.#engine, subjectOf(login)), engineAccess(this.#engine, access));
+  }
+
+  /**
+   * {@link decide} for the local session `localId` in `sessions` (the receiver's index). A session
+   * that ended, or was never tracked, is denied without asking the engine.
+   */
+  async decideSession(sessions: { contains(localId: string): boolean } | undefined, localId: string | undefined, login: SamlLogin, access: AccessRequest): Promise<Decision> {
+    if (!sessions || localId == null || !sessions.contains(localId)) {
+      await loadDecision();
+      return deny('no signed-in session');
+    }
+    return this.decide(login, access);
   }
 
   /** The identity provider, as its metadata describes it. */

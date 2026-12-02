@@ -7,7 +7,12 @@ const LOOPBACK = new Set(['localhost', '127.0.0.1', '::1']);
 
 /** Replace the port of a loopback URL. Anything else is returned unchanged. */
 export function onPort(url, port) {
-  const next = new URL(url);
+  let next;
+  try {
+    next = new URL(url);
+  } catch {
+    return url;
+  }
   // URL.hostname keeps the brackets on an IPv6 address: [::1], not ::1.
   const host = next.hostname.startsWith('[') ? next.hostname.slice(1, -1) : next.hostname;
   if (!LOOPBACK.has(host)) return url;
@@ -24,7 +29,12 @@ export function endpointsFor(entityId, acsUrl, options) {
   if (options.publicUrlGiven && options.publicUrl) {
     const base = new URL(options.publicUrl.endsWith('/') ? options.publicUrl : `${options.publicUrl}/`);
     const move = (value) => {
-      const next = new URL(value);
+      let next;
+      try {
+        next = new URL(value);
+      } catch {
+        return value;
+      }
       next.protocol = base.protocol;
       next.hostname = base.hostname;
       next.port = base.port;

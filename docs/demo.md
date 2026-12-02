@@ -27,7 +27,7 @@ Open <http://localhost:3000> and pick a response binding:
 - **HTTP-Artifact**: the browser brings back only a reference. The demo's server resolves it with a signed `ArtifactResolve` to iya-sts's artifact resolution service.
 - **HTTP-Redirect**: the Response in the query string. The SAML Web SSO profile forbids this for a Response because a signed one rarely fits in a URL. With encryption on, iya-sts's Response is about 20 KB and does not reach the browser. It is there to show that.
 
-The AuthnRequest goes on HTTP-Redirect (`requestBinding` in `demo/saml.json`), signed. Sign in as `saml-demo-user`. The page shows the NameID, the binding, the session index, whether the assertion arrived encrypted, and every attribute iya-sts released.
+The AuthnRequest goes on HTTP-Redirect (`requestBinding` in `demo/saml.json`), signed. Sign in as `saml-demo-user`. The heading is the username, else the NameID. The page also shows the NameID, the binding, the session index, whether the assertion arrived encrypted, and every attribute iya-sts released. With a `pep` section it links `GET /u/<account>/attribute-protected` (allowed when the directory attribute `attr1` is `abc123`) and `/u/<account>/orders/42` (allowed on GET when the sign-in carried an AuthnContextClassRef; any other method is denied), each decided for the account the page is about. `/attribute-protected` and `/orders/42` without an account work when one person is signed in to the browser; with several they answer 409 and ask which. Signed out, both are 401. Signed in, the status is the PEP's: 200 only for a Permit, 403 on a Deny or any failure.
 
 ## Several people in one browser
 
@@ -36,17 +36,21 @@ One browser can hold several signed-in people. The account bar at the top of a s
 - **How the browser holds them.** One cookie, `aset`, names an *account set* kept on the server. Each person in it is a session of their own: their own SAML login, attributes, CAEP and RISC events, and live event channel (`/u/<account>/events`, `/u/<account>/api/signals`).
 - **Adding a person** sends the AuthnRequest with `ForceAuthn="true"`, so iya-sts asks who is signing in instead of signing the current person in again by single sign-on. A person already in the set is signed in again in their own place.
 - **iya-sts must allow it.** With iya-sts's `authn.multipleAccounts` off, signing a second person in to the same browser ends the first person's iya-sts session. iya-sts then sends CAEP `session-revoked` for it, which ends that person's account here too. The setup script turns the setting on (see [Setting up iya-sts](configure.md)).
-- **Events stay with their person.** An event about one person reaches only that person's session and tabs. Ending one person's session at iya-sts signs out only their tabs.
+- **Events stay with their person.** An event about one person reaches only that person's session and tabs. Ending one person's session at iya-sts signs out only their tabs. A `session-revoked` whose IdP session matches no assertion's `SessionIndex` ends the sessions of the person it names (by subject, else email), and nobody else's.
+- **Two tabs adding people at once** both finish: each sign-in removes only its own request from the pending cookie and joins the browser's account set, which keeps its id, so neither person is lost whichever response the browser applies last. Each AuthnRequest is answered once; a second Response to it is refused.
+- **Two first sign-ins at once.** In a browser with nobody signed in yet, two sign-ins that finish at the same moment keep one person. The other tab says so and asks for that sign-in again, and no session is kept for that person.
+- **No planted account list.** Starting a sign-in gives the browser's account set a new id, so an `aset` value from before it reaches nothing. A sign-in that comes back to a different live account set from the one it started from is refused.
+- **Many browsers at once.** Every request is served concurrently, and `GET /live-status` says who is signed in to the asking browser only.
 
 Verified on 8081 with two people in one browser and a tab each. A password change for one shows only in that person's tab, and a global logout at iya-sts signs out only that person's tab; the other stays signed in and never reloads.
 
 ## Shared Signals: signed out by the identity provider
 
-`demo/saml.json`'s `ssf` block makes the demo a CAEP and RISC receiver. It keeps one poll stream at iya-sts, polls it every three seconds, and authenticates with mutual TLS using the SP's own key pair. That is the default (`"signals"` omitted or `true`). The shipped file keeps the `ssf` block, so this demo receives events.
+`demo/saml.json`'s `ssf` block makes the demo a CAEP and RISC receiver. It keeps one poll stream at iya-sts and polls it every three seconds. It authenticates with mutual TLS using the TLS client certificate the realm issued (`ssf.clientCertificate` and `ssf.clientKey`), and falls back to the SP key pair when that pair is absent. That is the default (`"signals"` omitted or `true`). The shipped file keeps the `ssf` block, so this demo receives events. `node scripts/configure-iya-sts.ts` writes the issued pair. `--pep` also writes the embedded PEP. See [Using the iya-sts Remote PEP](remote-pep.md).
 
 Set `"signals": false` to sign in without CAEP or RISC. The service provider still signs in. The demo does not start a receiver, even when the `ssf` block is still there, and it does not contact a transmitter or need transmitter metadata. The setup script then skips the Shared Signals role and scope. The events tab says signals are off.
 
-Once you're signed in, the page has two tabs. **Identity** shows what the SAML assertion said. **CAEP & RISC events** shows two things:
+Once you're signed in, the page has three tabs. **Identity** shows what the SAML assertion said. **Policy enforcement** is four collapsible panes (Decisions, Cached policy, The PEP, and Control plane). Denied counts refusals. With no PEP configured the tab says there is no policy enforcement point. **CAEP & RISC events** shows two things:
 
 - **The Shared Signals stream:** the receiver's state, the stream and its poll endpoint, how it authenticates, every event type it delivers (marked CAEP or RISC), and which of them end the session. A **Request verification event** button asks iya-sts to send the stream's verification event.
 - **The event log:** every CAEP and RISC event about this session or its person, plus the verification events this session asked for, newest first. Each entry shows its family, what the demo did ("ended this session", or "recorded; this session continues"), the subject (the person's `urn:uuid:` subject, the IdP session), every member the event carried (`initiating_entity`, `reason_admin`, `credential_type`, …) and its `jti`.
@@ -89,7 +93,7 @@ To run it without a container: `npm run build && npm start`.
 ## How it handles the browser
 
 - **`/events` and `/api/signals`** answer only for the session in the `sid` cookie (see above).
-- **`saml_pending`** holds the outstanding AuthnRequest ids (the last three, so two tabs can sign in at once), HMAC-signed, scoped to `/saml/acs`, for ten minutes. It is `SameSite=None; Secure`, because the HTTP-POST binding brings the browser back with a **cross-site POST**, on which a `Lax` cookie is not sent. Browsers treat `http://localhost` as secure, so this works locally. A deployment needs HTTPS.
+- **`saml_pending`** holds the outstanding AuthnRequest ids (the last three, so two tabs can sign in at once) and the account set they started from, HMAC-signed, `Path=/` so that `/login` keeps the other tabs' requests, for ten minutes. It is `SameSite=None; Secure`, because the HTTP-POST binding brings the browser back with a **cross-site POST**, on which a `Lax` cookie is not sent. Browsers treat `http://localhost` as secure, so this works locally. A deployment needs HTTPS.
 - **`sid`** is the session, `SameSite=Lax; HttpOnly`, set after the Response is accepted, and ending no later than the identity provider's `SessionNotOnOrAfter`.
 - The pages send a strict Content-Security-Policy. The POST-binding page is the one with a script, the auto-submit, allowed by a per-request nonce, and its `form-action` names only the identity provider. It also has a real submit button.
 - A refused sign-in shows the `SamlError` code and message. That is for the demo: a production application logs it and tells the person only that sign-in failed.
