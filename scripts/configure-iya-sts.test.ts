@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { ACR_ATTRIBUTE, ENCRYPTION, MULTIPLE_ACCOUNTS, filesOf, idpMetadataUrl, makePepKey, metadataFor, ordersPolicy, parseArgs, pepPlan, planFor, realmOf, ssfCalls, ssfClientPlan } from './configure-iya-sts.ts';
+import { ACR_ATTRIBUTE, ENCRYPTION, MULTIPLE_ACCOUNTS, filesOf, idpMetadataUrl, makePepKey, metadataFor, ordersPolicy, parseArgs, pepPlan, planFor, realmOf, ssfCalls, ssfClientPlan, waitUntilReadable } from './configure-iya-sts.ts';
 import { demoPort, endpointsFor, onPort } from './redirects.mjs';
 
 describe('configure-iya-sts', () => {
@@ -177,7 +177,10 @@ describe('configure-iya-sts', () => {
       entityId: file.entityId, acsUrl: file.acsUrl,
       privateKey: join(fixtures, 'sp.key'), certificate: join(fixtures, 'sp.crt'),
       idpMetadata: 'https://idp.example/metadata',
-      ssf: { transmitter: 'https://localhost:8081', pollIntervalMs: 3000 },
+      ssf: {
+        transmitter: 'https://localhost:8081', pollIntervalMs: 3000,
+        clientKey: 'generated/missing.key', clientCertificate: 'generated/missing.crt',
+      },
     }));
     const xml = metadataFor(metaConfig, endpoints.entityId, endpoints.acsUrl);
     assert.match(xml, /entityID="http:\/\/localhost:3001\/saml\/metadata"/);
@@ -185,6 +188,17 @@ describe('configure-iya-sts', () => {
     assert.doesNotMatch(xml, /localhost:3000/);
     const registered = planFor(files, 'https://localhost:8081', '', xml)[0]!.body as { fields: { samlSpMetadata: string } };
     assert.equal(registered.fields.samlSpMetadata, xml);
-    assert.equal(JSON.parse(readFileSync(metaConfig, 'utf8')).ssf.pollIntervalMs, 3000);
+    const saved = JSON.parse(readFileSync(metaConfig, 'utf8'));
+    assert.equal(saved.ssf.pollIntervalMs, 3000);
+    assert.equal(saved.ssf.clientKey, 'generated/missing.key');
+  });
+
+  it('waits for a file that is already there and gives up quickly when it is not', () => {
+    const present = join(dir, 'already.txt');
+    writeFileSync(present, 'x');
+    waitUntilReadable(present, 'ssf.clientKey', 0.3);
+    const started = Date.now();
+    assert.throws(() => waitUntilReadable(join(dir, 'missing.key'), 'ssf.clientKey', 0.3), /was not a readable file/);
+    assert.ok(Date.now() - started < 2000);
   });
 });

@@ -53,7 +53,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { randomBytes, X509Certificate } from 'node:crypto';
-import { closeSync, chmodSync, existsSync, fchmodSync, mkdirSync, openSync, readFileSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, chmodSync, existsSync, fchmodSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { main as cli } from '../packages/saml2-sp-nodejs/src/cli.ts';
@@ -262,9 +262,29 @@ export function filesOf(configPath: string): DemoFiles {
  * assertion consumer URL this run registers. The file on disk is not what is registered: a loopback
  * entityID is a different application on a different port.
  */
+/** Poll until path is a non-empty file. The realm writes the Shared Signals client certificate after the application exists. */
+export function waitUntilReadable(path: string, label: string, seconds = Number(process.env.SSF_CLIENT_WAIT_SECONDS ?? '30')): void {
+  const bound = Number.isFinite(seconds) ? seconds : 30;
+  const deadline = Date.now() + Math.max(bound, 0) * 1000;
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try {
+      const st = statSync(path);
+      if (st.isFile() && st.size > 0) return;
+    } catch {
+      // The file is not there yet.
+    }
+    if (Date.now() >= deadline) throw new Error(`${label} was not a readable file (${path})`);
+    Atomics.wait(pause, 0, 0, 200);
+  }
+}
+
 export function metadataFor(configPath: string, entityId: string, acsUrl: string): string {
   const raw = JSON.parse(readFileSync(configPath, 'utf8')) as SamlConfig;
   delete raw.idpCa;
+  // The metadata is the SP key pair only. The SSF client certificate may not
+  // exist yet: the realm issues it later in this run.
+  delete raw.ssf;
   raw.entityId = entityId;
   raw.acsUrl = acsUrl;
   return new ServiceProvider(resolveConfig(raw, dirname(resolve(configPath))), undefined).metadata();
@@ -837,6 +857,9 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       if (!r.body.ok) console.log(`  ${call.why}: already so (${errors.slice(0, 160)})`);
     }
     await issueSsfClientCertificate(api, get, files, args.config);
+    const issuedPaths = ssfClientPaths(args.config);
+    waitUntilReadable(issuedPaths.key, 'ssf.clientKey');
+    waitUntilReadable(issuedPaths.cert, 'ssf.clientCertificate');
     await retireSpTrust(api, files, args.config);
     console.log(`Shared Signals: ${files.entityId} holds SSF_MANAGE and authenticates to /ssf/* with the TLS client certificate the realm issued to it.`);
   }
