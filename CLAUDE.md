@@ -6,7 +6,7 @@ A SAML 2.0 service provider for a traditional Node.js application, and a CAEP an
 
 Documentation: <https://rcbj.github.io/saml2-sp-nodejs/>. The license is the MIT License in `LICENSE`. The Business Source License used by iya-sts does not apply here.
 
-Node.js 22.18 or later. The package engines field says `>=22.18.0`. Continuous integration runs the suite on 22.18.0 and 24.22.1. The published JavaScript runs on Node 22.12 or later.
+Node.js 22.18 or later. The package engines field says `>=22.18.0`. Continuous integration runs the suite with `docker build --target test` in the Node 26.13.1 image. The engines field still allows 22.18. The published JavaScript runs on Node 22.12 or later.
 
 ## Layout
 
@@ -42,17 +42,12 @@ Keep `request.id` with the browser until it returns. The package README and `pac
 ## Tests
 
 ```sh
-npm ci
-npm test
-npm run build
-npm run version:check
+docker build --target test .
 ```
 
-`npm test` runs `node:test` on the TypeScript sources in `packages/saml2-sp-nodejs/test` and on `scripts/*.test.ts`. The library tests use the stub identity provider in `test/stub-idp.ts`, which signs responses, encrypts assertions, and resolves artifacts. `version:check` fails unless every manifest is `M.N.0`.
+The test stage runs `npm test` and the manifest check. The parent build stage already runs `npm run build`. `npm test` runs `node:test` on the TypeScript sources in `packages/saml2-sp-nodejs/test` and on `scripts/*.test.ts`. The library tests use the stub identity provider in `test/stub-idp.ts`, which signs responses, encrypts assertions, and resolves artifacts. `version:check` fails unless every manifest is `M.N.0`. The test stage is a sibling of the demo stage, so `docker build .` and `docker compose build` do not run it.
 
-The container unit suite is `docker build --target test .`. The test stage runs `npm test` and is a sibling of the demo stage, so `docker build .` and `docker compose build` do not run it.
-
-`.github/workflows/tests.yml` also builds the demo image and checks that `/login` returns a signed Redirect AuthnRequest. That job publishes host port 3000. Do not run it while a demo is already bound there. The in-process commands above do not need the container. Do not change that workflow for the live sign-in.
+`.github/workflows/tests.yml` runs that build on every push and pull request, then builds the demo image and checks that `/login` returns a signed Redirect AuthnRequest. The demo job publishes host port 3000. Do not run it while a demo is already bound there. Do not change that workflow for the live sign-in.
 
 `.github/workflows/nightly.yml` runs `docker build --target test .` and then `python3 scripts/live_iya_sts.py` at 06:11 UTC (`11 6 * * *`), and on `workflow_dispatch`. GitHub runs the schedule only from the default branch. The live script never binds host port 3000, 8081, or 18481 to 18495.
 

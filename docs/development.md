@@ -7,10 +7,10 @@ title: Development and releases
 ## Tests
 
 ```sh
-npm install
-npm test
-npm run build
+docker build --target test .
 ```
+
+That image runs `npm test` and the manifest check. The build stage compiles the library before the tests.
 
 The library's tests run with `node:test` on the TypeScript sources directly, against a stub identity provider (`packages/saml2-sp-nodejs/test/stub-idp.ts`) that writes and signs Responses with its own key, encrypts assertions, signs Redirect-binding query strings and runs an artifact resolution service that checks the signed `ArtifactResolve`. They cover:
 
@@ -30,7 +30,7 @@ Node.js 22.18 or later is required for the TypeScript sources to run as they are
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `tests.yml` | every push and pull request | `npm test`, the build, the manifests check, then builds the demo image and checks its pages, headers and metadata |
+| `tests.yml` | every push and pull request | `docker build --target test` (the suite, the build, the manifests check), then builds the demo image and checks its pages, headers and metadata |
 | `npm-publish.yml` | pushes to `main` and `develop` that change the package | tests, stamps the version, packs and publishes to npm with provenance |
 | `pages.yml` | pushes to `main` that change the docs or the source | builds this site and the TypeDoc reference |
 
