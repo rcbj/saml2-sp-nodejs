@@ -41,7 +41,7 @@ COPY demo/public demo/public
 COPY demo/test demo/test
 COPY scripts scripts
 COPY VERSION VERSION
-RUN npm test
+RUN npm test && node scripts/version.mjs --check-manifests
 
 FROM node:26.13.1-alpine
 ENV NODE_ENV=production
