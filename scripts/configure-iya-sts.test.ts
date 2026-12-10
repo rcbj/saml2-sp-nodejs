@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { ACR_ATTRIBUTE, ENCRYPTION, MULTIPLE_ACCOUNTS, filesOf, idpMetadataUrl, makePepKey, metadataFor, ordersPolicy, parseArgs, pepPlan, planFor, realmOf, ssfCalls, ssfClientPlan, waitUntilReadable } from './configure-iya-sts.ts';
+import { ACR_ATTRIBUTE, ENCRYPTION, MULTIPLE_ACCOUNTS, PEP_NAME, filesOf, idpMetadataUrl, makePepKey, metadataFor, ordersPolicy, parseArgs, pepPlan, planFor, realmOf, ssfCalls, ssfClientPlan, waitUntilReadable } from './configure-iya-sts.ts';
 import { demoPort, endpointsFor, onPort } from './redirects.mjs';
 
 describe('configure-iya-sts', () => {
@@ -85,7 +85,7 @@ describe('configure-iya-sts', () => {
     const plan = planFor(files, 'https://localhost:8081', '', 'x');
     assert.ok(plan.some((c) => c.path.endsWith('/applications/issue-tls-client-certificate')));
     assert.deepEqual(ssfClientPlan(files, 'https://localhost:8081')[1]!.body, {
-      application: files.entityId, password: '<one-time>', keyAlg: 'ec-p256', label: 'saml2-sp demo SSF',
+      application: files.entityId, password: '<one-time>', keyAlg: 'ec-p256', label: 'saml2-sp-nodejs demo SSF',
     });
     assert.ok(!plan.some((c) => c.path.endsWith('/tls/trust/add') || c.path.endsWith('/applications/add-certificate')));
     assert.ok(!planFor(filesOf(config), 'https://localhost:8081', '', 'x').some((c) => c.path.includes('issue-tls-client-certificate')), 'no ssf block, no access');
@@ -129,11 +129,12 @@ describe('configure-iya-sts', () => {
     assert.throws(() => parseArgs(['--public-url', ''], {}), /empty/);
     assert.throws(() => parseArgs(['--bogus'], {}), /Unknown argument/);
     assert.equal(parseArgs(['--pep'], {}).pep, 'local');
+    assert.equal(parseArgs(['--pep'], {}).pepName, 'pep-saml2-sp-nodejs-demo');
     assert.equal(parseArgs(['--pep', 'central', '--pep-name', 'pep-a'], {}).pep, 'central');
     assert.equal(parseArgs(['--pep', 'central', '--pep-name', 'pep-a'], {}).pepName, 'pep-a');
     assert.throws(() => parseArgs(['--pep', 'bogus'], {}), /central or local/);
     const files = filesOf(config);
-    const lines = pepPlan(files, 'https://localhost:8081', 'pep-saml-demo', 'local').join('\n');
+    const lines = pepPlan(files, 'https://localhost:8081', PEP_NAME, 'local').join('\n');
     assert.match(lines, new RegExp(ACR_ATTRIBUTE));
     assert.match(ordersPolicy(), /urn:example:acr/);
     assert.match(ordersPolicy('samlspdemolocked', 'deny'), /read_effect|deny/);

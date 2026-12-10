@@ -36,7 +36,7 @@ Every step can be run again: an existing application has its metadata consumed a
 | `--test-user name`, `--no-test-user` | Another test user, or none. |
 | `--dry-run` | Print the plan and send nothing. |
 | `--pep [local\|central]` | Set up the embedded PEP after the service provider is registered. A bare `--pep` is `local`. See [Using the iya-sts Remote PEP](remote-pep.md). |
-| `--pep-name name` | The PEP's service account. Default `pep-saml-demo`. |
+| `--pep-name name` | The PEP's service account. Default `pep-saml2-sp-nodejs-demo`. |
 
 ### The management API secret
 

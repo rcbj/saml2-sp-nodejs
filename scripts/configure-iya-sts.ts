@@ -71,11 +71,11 @@ export const SP_CERT_CN = 'saml2-sp-nodejs demo SP';
 /** The receiver's TLS client certificate, issued by the realm. */
 export const SSF_CLIENT_KEY = 'generated/ssf-client.key';
 export const SSF_CLIENT_CERT = 'generated/ssf-client.crt';
-export const SSF_CLIENT_LABEL = 'saml2-sp demo SSF';
+export const SSF_CLIENT_LABEL = 'saml2-sp-nodejs demo SSF';
 export const RETIRED_SP_CERTS = 'generated/retired-sp-certificates.txt';
 /** The PEP's own key, beside the configuration. Never the SP key and never the receiver's key. */
 export const PEP_KEY = 'generated/pep-key.pem';
-export const PEP_NAME = 'pep-saml-demo';
+export const PEP_NAME = 'pep-saml2-sp-nodejs-demo';
 export const PEP_GROUP = 'remote-peps';
 export const PEP_EVENT = 'urn:iya:sts:secevent:event-type:pep-policies-changed';
 /** One catalogue row for every demo in the realm. Do not use a different id. */

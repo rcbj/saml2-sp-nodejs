@@ -38,7 +38,7 @@ Register the service provider from its metadata (`/admin-api/applications/create
 
 ### 2. Create the PEP's service account
 
-A directory account with no password, owned by `admin-write`, in the group `remote-peps`. The demo's account is `pep-saml-demo` (`--pep-name`).
+A directory account with no password, owned by `admin-write`, in the group `remote-peps`. The demo's account is `pep-saml2-sp-nodejs-demo` (`--pep-name`).
 
 ### 3. Make the PEP's key, certify it and bind the PEP
 
@@ -246,7 +246,7 @@ The signed-in home page has three tabs: **Identity**, **CAEP & RISC events**, an
 
 With a `pep` section, the demo protects `GET /attribute-protected` (`read` of `attribute-protected` / `attr1`) and `/orders/<id>` (`read` on GET, `write` on any other method, type `order`, id the path segment). No sign-in is 401, and the body says to sign in first; it does not redirect. The status after that is `decision.httpStatus()`: 200 on a Permit, 403 on a Deny and on Unavailable. When the service provider will not load, the page is 403 as well. The subject is the account in the URL, `/u/<account>/attribute-protected` or `/u/<account>/orders/<id>`, and the page names it. Without an account in the URL the page decides only when one person is signed in to the browser; with several it answers 409 and links each. `decideSession` uses the index the receiver shares, so a session that was signed out or ended by an event is a Deny even if a cookie still names it.
 
-One command sets the demo up: `node scripts/configure-iya-sts.ts --pep` (local) or `--pep central` (`--pep-name`, default `pep-saml-demo`), inside the demo image. After registering the service provider it does steps 2 to 6, gives the test user `attr1=abc123`, makes the PEP's key under umask 077, so `generated/pep-key.pem` is created 0600 and never readable by anyone else, and writes the `pep` section (`name`, `mode`, `assertionKey` `generated/pep-key.pem`), keeping other members. The Shared Signals receiver's TLS client certificate is the one the realm issues (`generated/ssf-client.key` mode 0600 and `generated/ssf-client.crt`). The SP certificate is not added to the process-wide truststore. An anchor an earlier run added is removed. `--dry-run` lists every call and prints no secret.
+One command sets the demo up: `node scripts/configure-iya-sts.ts --pep` (local) or `--pep central` (`--pep-name`, default `pep-saml2-sp-nodejs-demo`), inside the demo image. After registering the service provider it does steps 2 to 6, gives the test user `attr1=abc123`, makes the PEP's key under umask 077, so `generated/pep-key.pem` is created 0600 and never readable by anyone else, and writes the `pep` section (`name`, `mode`, `assertionKey` `generated/pep-key.pem`), keeping other members. The Shared Signals receiver's TLS client certificate is the one the realm issues (`generated/ssf-client.key` mode 0600 and `generated/ssf-client.crt`). The SP certificate is not added to the process-wide truststore. An anchor an earlier run added is removed. `--dry-run` lists every call and prints no secret.
 
 ```sh
 docker compose build
