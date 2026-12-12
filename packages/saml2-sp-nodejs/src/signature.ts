@@ -15,6 +15,7 @@
 import type { KeyObject, X509Certificate } from 'node:crypto';
 import { SignedXml } from 'xml-crypto';
 import { SamlError } from './errors.ts';
+import { DIGEST_METHODS, SIGNATURE_METHODS, useVerificationAlgorithms } from './xml-algorithms.ts';
 import { NS, attr, child, children, serialize } from './xml.ts';
 
 const EXC_C14N = 'http://www.w3.org/2001/10/xml-exc-c14n#';
@@ -22,16 +23,11 @@ const EXC_C14N_COMMENTS = 'http://www.w3.org/2001/10/xml-exc-c14n#WithComments';
 const C14N = 'http://www.w3.org/TR/2001/REC-xml-c14n-20010315';
 const ENVELOPED = 'http://www.w3.org/2000/09/xmldsig#enveloped-signature';
 
-export const SIGNATURE_ALGORITHMS: Record<string, string> = {
-  'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256': 'sha256',
-  'http://www.w3.org/2001/04/xmldsig-more#rsa-sha384': 'sha384',
-  'http://www.w3.org/2001/04/xmldsig-more#rsa-sha512': 'sha512',
-};
-const DIGEST_ALGORITHMS = new Set([
-  'http://www.w3.org/2001/04/xmlenc#sha256',
-  'http://www.w3.org/2001/04/xmldsig-more#sha384',
-  'http://www.w3.org/2001/04/xmlenc#sha512',
-]);
+/**
+ * The SignatureMethod URIs accepted: rsa-sha256/384/512, ecdsa-sha256/384, ml-dsa-44/65/87 and
+ * slh-dsa-sha2-128s (see xml-algorithms.ts). SHA-1 and HMAC are refused.
+ */
+export const SIGNATURE_ALGORITHMS: readonly string[] = SIGNATURE_METHODS;
 const TRANSFORMS = new Set([ENVELOPED, EXC_C14N, EXC_C14N_COMMENTS, C14N]);
 const CANONICALIZATIONS = new Set([EXC_C14N, EXC_C14N_COMMENTS, C14N]);
 
@@ -65,13 +61,13 @@ export function verifySigned(xml: string, el: Element, certs: readonly X509Certi
   const c14n = algorithmOf(signedInfo, 'CanonicalizationMethod');
   if (!CANONICALIZATIONS.has(c14n)) throw new SamlError('signature', `${what}'s signature uses the canonicalization ${c14n || '(none)'}, which is refused`);
   const sigAlg = algorithmOf(signedInfo, 'SignatureMethod');
-  if (!SIGNATURE_ALGORITHMS[sigAlg]) throw new SamlError('signature', `${what}'s signature uses ${sigAlg || '(none)'}, which is refused (SHA-1 and non-RSA algorithms are not accepted)`);
+  if (!SIGNATURE_ALGORITHMS.includes(sigAlg)) throw new SamlError('signature', `${what}'s signature uses ${sigAlg || '(none)'}, which is refused (accepted: RSA-SHA256/384/512, ECDSA-SHA256/384, ML-DSA-44/65/87, SLH-DSA-SHA2-128s; never SHA-1)`);
   const refs = children(signedInfo, NS.ds, 'Reference');
   if (refs.length !== 1) throw new SamlError('signature', `${what}'s signature has ${refs.length} references; exactly one is accepted`);
   const ref = refs[0]!;
   if (attr(ref, 'URI') !== `#${id}`) throw new SamlError('signature', `${what}'s signature refers to ${attr(ref, 'URI') ?? '(nothing)'}, not to ${what} itself (#${id})`);
   const digest = algorithmOf(ref, 'DigestMethod');
-  if (!DIGEST_ALGORITHMS.has(digest)) throw new SamlError('signature', `${what}'s signature digests with ${digest || '(none)'}, which is refused`);
+  if (!Object.hasOwn(DIGEST_METHODS, digest)) throw new SamlError('signature', `${what}'s signature digests with ${digest || '(none)'}, which is refused`);
   const transforms = child(ref, NS.ds, 'Transforms');
   for (const t of transforms ? children(transforms, NS.ds, 'Transform') : []) {
     const alg = attr(t, 'Algorithm') ?? '';
@@ -84,6 +80,8 @@ export function verifySigned(xml: string, el: Element, certs: readonly X509Certi
     // getCertFromKeyInfo returns null so the certificate a message carries is never used: only the
     // identity provider's own certificates, from its metadata, are.
     const sig = new SignedXml({ publicCert: cert.toString(), getCertFromKeyInfo: () => null });
+    // This library's own methods replace xml-crypto's: each checks the certificate's key type first.
+    useVerificationAlgorithms(sig);
     sig.loadSignature(serialize(sigEl));
     try {
       if (sig.checkSignature(xml)) {

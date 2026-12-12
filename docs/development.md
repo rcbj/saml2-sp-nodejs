@@ -17,6 +17,7 @@ The library's tests run with `node:test` on the TypeScript sources directly, aga
 - the configuration, the IdP metadata, and this service provider's metadata;
 - the AuthnRequest on both bindings, with its signature verified independently;
 - the Response on HTTP-POST: signed Response, signed assertion, neither, an altered assertion, another key, three signature-wrapping attacks, audience, recipient, expiry, destination, issuer, `InResponseTo`, unsolicited, replay, a non-success status, a DOCTYPE;
+- signature algorithms: iya-sts's interop vectors (`test/fixtures/sig-interop`), every XML SignatureMethod and every SET algorithm, valid and tampered, and the allow-lists held to what the vectors prove;
 - encryption: AES-GCM and AES-CBC, RSA-OAEP with SHA-1 and SHA-256, an altered ciphertext, `EncryptedAttribute`, and `wantAssertionsEncrypted`;
 - HTTP-Redirect: the query signature, another key, a changed RelayState;
 - HTTP-Artifact: resolution on GET and POST, an artifact already used, an artifact from another identity provider;

@@ -8,7 +8,7 @@ A **SAML 2.0 service provider** for **server-side** Node.js applications: the tr
 
 - **Signed AuthnRequests**, always: on HTTP-Redirect (a query-string signature) or HTTP-POST (an enveloped signature).
 - **Responses on all three bindings**: HTTP-POST, HTTP-Artifact (the artifact resolved with a signed `ArtifactResolve` over SOAP, so the Response never passes through the browser), and HTTP-Redirect.
-- **Strict validation**: signatures only against the identity provider's own metadata certificates, read from what was signed (no signature wrapping), audience, recipient, time window, `InResponseTo`, and each assertion accepted once.
+- **Strict validation**: signatures only against the identity provider's own metadata certificates (RSA-SHA256/384/512, ECDSA-SHA256/384, ML-DSA-44/65/87 or SLH-DSA-SHA2-128s), read from what was signed (no signature wrapping), audience, recipient, time window, `InResponseTo`, and each assertion accepted once.
 - **Encryption**: `EncryptedAssertion`, `EncryptedID` and `EncryptedAttribute` decrypted with `node:crypto` (AES-GCM/CBC, RSA-OAEP; PKCS#1 v1.5 refused), and an option that refuses a plaintext assertion.
 - **Metadata both ways**: this service provider's written from its configuration, the identity provider's read from a file or a URL.
 
