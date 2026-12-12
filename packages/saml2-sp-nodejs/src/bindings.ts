@@ -9,10 +9,11 @@
 //   HTTP-POST      the message base64'd in a form field, posted by the browser; any signature is inside
 //                  the XML.
 
-import { sign, verify, type KeyObject, type X509Certificate } from 'node:crypto';
+import { sign, type KeyObject, type X509Certificate } from 'node:crypto';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { SamlError } from './errors.ts';
 import { RSA_SHA256, SIGNATURE_ALGORITHMS } from './signature.ts';
+import { verifySignatureValue } from './xml-algorithms.ts';
 import { escapeXml } from './xml.ts';
 
 const MAX_INFLATED = 1024 * 1024;
@@ -69,18 +70,21 @@ export function readRedirect(rawQuery: string, param: 'SAMLRequest' | 'SAMLRespo
   const signature = raw.get('Signature');
   if (signature === undefined) return { xml, relayState, signed: false };
   const sigAlg = decodeComponent(raw.get('SigAlg') ?? '');
-  const hash = SIGNATURE_ALGORITHMS[sigAlg];
-  if (!hash) throw new SamlError('signature', `the query is signed with ${sigAlg || '(no SigAlg)'}, which is refused`);
+  if (!SIGNATURE_ALGORITHMS.includes(sigAlg)) throw new SamlError('signature', `the query is signed with ${sigAlg || '(no SigAlg)'}, which is refused`);
   // The signed string is built from the values AS THEY ARRIVED, not re-encoded (Bindings 3.4.4.1).
   const signedParts = [`${param}=${message}`];
   if (raw.has('RelayState')) signedParts.push(`RelayState=${raw.get('RelayState')}`);
   signedParts.push(`SigAlg=${raw.get('SigAlg')}`);
   const data = Buffer.from(signedParts.join('&'), 'utf8');
-  const sigBytes = Buffer.from(decodeComponent(signature), 'base64');
+  const sigValue = decodeComponent(signature);
   for (const cert of certs) {
-    if (verify(hash, data, cert.publicKey, sigBytes)) {
-      return { xml, relayState, signed: true };
+    let ok = false;
+    try {
+      ok = verifySignatureValue(sigAlg, data, cert.publicKey, sigValue);
+    } catch {
+      // A certificate whose key is not of the SigAlg's kind is not this signer.
     }
+    if (ok) return { xml, relayState, signed: true };
   }
   throw new SamlError('signature', 'the query string signature does not verify against the identity provider\'s certificate');
 }
