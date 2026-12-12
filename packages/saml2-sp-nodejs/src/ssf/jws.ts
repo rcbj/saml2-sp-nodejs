@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Verifying a Security Event Token (RFC 8417, a JWT) against the transmitter's published keys, with
-// node:crypto alone (OpenSSL 3.5 in Node 24.7 and later). The key is chosen by `kid` from the JWKS,
+// node:crypto alone (OpenSSL 3.5, Node.js 24.8 and later). The key is chosen by `kid` from the JWKS,
 // never from the token, and the key's type must fit the algorithm: an EC key on another curve, an
 // OKP key whose crv the algorithm does not use, or an AKP key bound to another algorithm is not a
 // candidate. `none` and the HMAC algorithms are refused: a transmitter signs with its private key.
@@ -232,25 +232,7 @@ function derVerify(hash: string, message: Buffer, key: KeyObject, sig: Buffer): 
   }
 }
 
-/**
- * Whether this Node.js reads the key type: ML-DSA and SLH-DSA need OpenSSL 3.5 (Node 24.7 and later).
- * An algorithm the runtime cannot verify is left off the list rather than failing at the first token.
- */
-function runtimeHas(pq: Pq): boolean {
-  try {
-    pqKey(pq, Buffer.alloc(pq.pub));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-for (const [alg, spec] of Object.entries(ALGS)) {
-  const pq = spec.family === 'pq' ? spec : spec.family === 'composite' ? spec.ml : undefined;
-  if (pq && !runtimeHas(pq)) delete ALGS[alg];
-}
-
-/** The JWS algorithms this module verifies (in this runtime). HMAC and `none` are not among them. */
+/** The JWS algorithms this module verifies. HMAC and `none` are not among them. */
 export const SUPPORTED_JWS_ALGS: readonly string[] = Object.freeze(Object.keys(ALGS));
 
 export interface VerifiedJws {

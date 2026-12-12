@@ -11,7 +11,7 @@
 // - ml-dsa-44/65/87 and slh-dsa-sha2-128s (draft-eastlake-rfc9231bis-xmlsec-uris-11, an individual draft
 //   whose URIs may still change): pure ML-DSA (FIPS 204) / SLH-DSA (FIPS 205) with an empty context over
 //   the canonical SignedInfo, the key from an X.509 certificate whose subjectPublicKeyInfo is the
-//   signing key (RFC 9881, RFC 9909). Needs Node.js 24.7 or later (OpenSSL 3.5).
+//   signing key (RFC 9881, RFC 9909). Needs Node.js 24.8 or later (OpenSSL 3.5).
 //
 // Node.js's own node:crypto does all of it; no other dependency.
 
@@ -46,38 +46,7 @@ export const DIGEST_METHODS: Record<string, string> = {
 
 const EC_FIELD: Record<string, number> = { prime256v1: 32, secp384r1: 48, secp521r1: 66 };
 
-/** Whether this Node.js reads the post-quantum key type (OpenSSL 3.5, Node.js 24.7 and later). */
-function runtimeHas(type: string): boolean {
-  // A key of that type whose octets are all zero: only the type matters here.
-  const raw: Record<string, [string, number]> = {
-    'ml-dsa-44': ['0609608648016503040311', 1312],
-    'ml-dsa-65': ['0609608648016503040312', 1952],
-    'ml-dsa-87': ['0609608648016503040313', 2592],
-    'slh-dsa-sha2-128s': ['0609608648016503040314', 32],
-  };
-  const [oid, size] = raw[type]!;
-  const bitString = Buffer.concat([Buffer.from([0x03]), derLength(size + 1), Buffer.from([0]), Buffer.alloc(size)]);
-  const algorithm = Buffer.concat([Buffer.from([0x30, oid.length / 2]), Buffer.from(oid, 'hex')]);
-  const body = Buffer.concat([algorithm, bitString]);
-  try {
-    return createPublicKey({ key: Buffer.concat([Buffer.from([0x30]), derLength(body.length), body]), format: 'der', type: 'spki' }).asymmetricKeyType === type;
-  } catch {
-    return false;
-  }
-}
-
-function derLength(n: number): Buffer {
-  if (n < 0x80) return Buffer.from([n]);
-  const bytes: number[] = [];
-  for (let v = n; v > 0; v >>= 8) bytes.unshift(v & 0xff);
-  return Buffer.from([0x80 | bytes.length, ...bytes]);
-}
-
-for (const [uri, method] of Object.entries(METHODS)) {
-  if (method.kind === 'pq' && !runtimeHas(method.type)) delete METHODS[uri];
-}
-
-/** The SignatureMethod URIs this library verifies, in this runtime. */
+/** The SignatureMethod URIs this library verifies. */
 export const SIGNATURE_METHODS: readonly string[] = Object.freeze(Object.keys(METHODS));
 
 /** The key xml-crypto hands over: the configured certificate's PEM, or a key. */

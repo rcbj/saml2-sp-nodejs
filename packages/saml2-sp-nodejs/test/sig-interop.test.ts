@@ -127,7 +127,7 @@ describe('iya-sts signature interop vectors (JWS)', () => {
     const local = localEd25519();
     if (verifyCompactJws(local.token, local.keys)) proven.add('Ed25519');
     assert.deepEqual(SUPPORTED_JWS_ALGS.filter((alg) => !proven.has(alg)), []);
-    // And every asymmetric algorithm iya-sts signs a SET with is on the list (Node 24.7 and later).
+    // And every asymmetric algorithm iya-sts signs a SET with is on the list (the engines floor, Node.js 24.8, has them all).
     assert.deepEqual([...new Set(signed.map((v) => v.alg))].filter((alg) => !SUPPORTED_JWS_ALGS.includes(alg)), []);
   });
 });
