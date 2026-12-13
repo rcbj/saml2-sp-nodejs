@@ -81,7 +81,7 @@ describe('signed requests, every method', () => {
       const redirect = sp.login({ requestBinding: 'redirect', relayState: '/after' });
       assert.equal(redirect.binding, 'redirect');
       const query = redirect.url.slice(redirect.url.indexOf('?') + 1);
-      assert.match(query, new RegExp(`SigAlg=${encodeURIComponent(c.method).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+      assert.ok(query.includes(`SigAlg=${encodeURIComponent(c.method)}`));
       assert.equal(readRedirect(query, 'SAMLRequest', certs).signed, true);
       const tampered = query.replace('RelayState=%2Fafter', 'RelayState=%2Fother');
       assert.throws(() => readRedirect(tampered, 'SAMLRequest', certs), (err: unknown) => err instanceof SamlError && err.code === 'signature');
@@ -91,8 +91,8 @@ describe('signed requests, every method', () => {
       assert.equal(post.binding, 'post');
       const doc = parseXml(post.xml);
       assert.ok(verifySigned(post.xml, doc.documentElement, certs, 'the AuthnRequest'));
-      assert.match(post.xml, new RegExp(`<ds:SignatureMethod Algorithm="${c.method}"`));
-      assert.match(post.xml, new RegExp(`<ds:DigestMethod Algorithm="${digestMethodFor(c.method)}"`));
+      assert.ok(post.xml.includes(`<ds:SignatureMethod Algorithm="${c.method}"`));
+      assert.ok(post.xml.includes(`<ds:DigestMethod Algorithm="${digestMethodFor(c.method)}"`));
       assert.match(post.xml, /<ds:CanonicalizationMethod Algorithm="http:\/\/www.w3.org\/2001\/10\/xml-exc-c14n#"/);
       // The signature sits right after the Issuer.
       assert.match(post.xml, /<\/saml:Issuer><ds:Signature/);
@@ -103,7 +103,7 @@ describe('signed requests, every method', () => {
       assert.equal(received.length, 1);
       const resolve = /<samlp:ArtifactResolve[\s\S]*<\/samlp:ArtifactResolve>/.exec(received[0]!)![0];
       assert.ok(verifySigned(resolve, parseXml(resolve).documentElement, certs, 'the ArtifactResolve'));
-      assert.match(resolve, new RegExp(`<ds:SignatureMethod Algorithm="${c.method}"`));
+      assert.ok(resolve.includes(`<ds:SignatureMethod Algorithm="${c.method}"`));
       artifact(`saml-artifactresolve--${name}`, { kind: 'saml_post', method: name, xml: resolve, root: 'ArtifactResolve', sp_certificate_pem: pair.certificatePem, expect: 'accepted' });
 
       const metadata = sp.metadata();
