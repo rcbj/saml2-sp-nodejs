@@ -75,12 +75,20 @@ export function usernameOf(login: Pick<SamlLogin, 'attributes'>): string | undef
   return undefined;
 }
 
+function decryptionKeyOf(ctx: ValidationContext): KeyObject {
+  if (!ctx.decryptionKey) throw new SamlError('decryption', 'the message is encrypted, and this service provider has no decryption key (decryptionKey, or an RSA privateKey)');
+  return ctx.decryptionKey;
+}
+
 export interface ValidationContext {
   entityId: string;
   acsUrl: string;
   idpEntityId: string;
   idpCertificates: readonly X509Certificate[];
-  decryptionKey: KeyObject;
+  /** The key encrypted content is decrypted with; absent when the service provider has none. */
+  decryptionKey: KeyObject | undefined;
+  /** Accept AES-CBC content. */
+  allowCbcEncryption: boolean;
   clockSkewMs: number;
   wantAssertionsSigned: boolean;
   wantAssertionsEncrypted: boolean;
@@ -185,7 +193,7 @@ export async function validateResponse(received: ReceivedResponse, ctx: Validati
   let assertion: Element;
   let assertionXml: string;
   if (encrypted.length) {
-    assertionXml = decryptElement(encrypted[0]!, ctx.decryptionKey);
+    assertionXml = decryptElement(encrypted[0]!, decryptionKeyOf(ctx), { allowCbc: ctx.allowCbcEncryption });
     const doc = parseXml(assertionXml, 'the decrypted assertion');
     assertUniqueIds(doc);
     assertion = doc.documentElement;
@@ -213,7 +221,7 @@ export async function validateResponse(received: ReceivedResponse, ctx: Validati
   let nameIdEl = child(subject, NS.saml, 'NameID');
   const encryptedId = child(subject, NS.saml, 'EncryptedID');
   if (!nameIdEl && encryptedId) {
-    const doc = parseXml(decryptElement(encryptedId, ctx.decryptionKey), 'the decrypted NameID');
+    const doc = parseXml(decryptElement(encryptedId, decryptionKeyOf(ctx), { allowCbc: ctx.allowCbcEncryption }), 'the decrypted NameID');
     nameIdEl = doc.documentElement;
     if (nameIdEl.namespaceURI !== NS.saml || nameIdEl.localName !== 'NameID') invalid('the EncryptedID does not hold a NameID');
   }
@@ -274,7 +282,7 @@ export async function validateResponse(received: ReceivedResponse, ctx: Validati
     // An EncryptedAttribute (Core 2.7.3.2) is decrypted to the Attribute it holds; the assertion's
     // signature covers its ciphertext, so it was verified above like everything else.
     const decrypted = children(statement, NS.saml, 'EncryptedAttribute').map((e) => {
-      const el = parseXml(decryptElement(e, ctx.decryptionKey), 'the decrypted attribute').documentElement;
+      const el = parseXml(decryptElement(e, decryptionKeyOf(ctx), { allowCbc: ctx.allowCbcEncryption }), 'the decrypted attribute').documentElement;
       if (el.namespaceURI !== NS.saml || el.localName !== 'Attribute') invalid('an EncryptedAttribute does not hold an Attribute');
       return el;
     });

@@ -9,22 +9,23 @@
 //   HTTP-POST      the message base64'd in a form field, posted by the browser; any signature is inside
 //                  the XML.
 
-import { sign, type KeyObject, type X509Certificate } from 'node:crypto';
+import type { KeyObject, X509Certificate } from 'node:crypto';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { SamlError } from './errors.ts';
 import { RSA_SHA256, SIGNATURE_ALGORITHMS } from './signature.ts';
-import { verifySignatureValue } from './xml-algorithms.ts';
+import { signatureValue, verifySignatureValue } from './xml-algorithms.ts';
 import { escapeXml } from './xml.ts';
 
 const MAX_INFLATED = 1024 * 1024;
 
 /** The query string for a message sent on HTTP-Redirect, signed with the service provider's key. */
-export function redirectQuery(param: 'SAMLRequest' | 'SAMLResponse', xml: string, relayState: string | undefined, key: KeyObject): string {
+export function redirectQuery(param: 'SAMLRequest' | 'SAMLResponse', xml: string, relayState: string | undefined, key: KeyObject, signatureMethod = RSA_SHA256): string {
   const parts = [`${param}=${encodeURIComponent(deflateRawSync(Buffer.from(xml, 'utf8')).toString('base64'))}`];
   if (relayState !== undefined) parts.push(`RelayState=${encodeURIComponent(relayState)}`);
-  parts.push(`SigAlg=${encodeURIComponent(RSA_SHA256)}`);
+  parts.push(`SigAlg=${encodeURIComponent(signatureMethod)}`);
+  // The signed octets are the query as sent, still percent-encoded (Bindings 3.4.4.1).
   const signed = parts.join('&');
-  const signature = sign('sha256', Buffer.from(signed, 'utf8'), key).toString('base64');
+  const signature = signatureValue(signatureMethod, Buffer.from(signed, 'utf8'), key);
   return `${signed}&Signature=${encodeURIComponent(signature)}`;
 }
 
