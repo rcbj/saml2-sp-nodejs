@@ -25,13 +25,13 @@ The library's tests run with `node:test` on the TypeScript sources directly, aga
 
 `npm run build` compiles `src/*.ts` to `dist/*.js` and `dist/*.d.ts` with TypeScript 7, strict.
 
-Node.js 24.8 or later is required (`engines` `>=24.8.0`): it is the oldest Node.js whose node:crypto verifies every signature algorithm the library accepts, and it runs the TypeScript sources as they are. The `floor` job in `tests.yml` runs the suite on `node:24.8.0-alpine`.
+Node.js 24.22.1 or later is required (`engines` `>=24.22.1`): it is the release that fixes HTTP2Shell (CVE-2026-111497), and it runs the TypeScript sources as they are. Node.js 24.8 is the oldest whose node:crypto verifies every signature algorithm the library accepts. The `floor` job in `tests.yml` runs the suite on `node:24.22.1-alpine`.
 
 ## Continuous integration
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `tests.yml` | every push and pull request | `docker build --target test` (the suite, the build, the manifests check); the same test stage on `node:24.8.0-alpine`, the engines floor; then builds the demo image and checks its pages, headers and metadata |
+| `tests.yml` | every push and pull request | `docker build --target test` (the suite, the build, the manifests check); the same test stage on `node:24.22.1-alpine`, the engines floor; then builds the demo image and checks its pages, headers and metadata |
 | `npm-publish.yml` | pushes to `main` and `develop` that change the package | tests, stamps the version, packs and publishes to npm with provenance |
 | `pages.yml` | pushes to `main` that change the docs or the source | builds this site and the TypeDoc reference |
 
