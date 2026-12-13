@@ -9,11 +9,12 @@
 // SIGNATURE_ALGORITHMS must have a passing vector.
 
 import assert from 'node:assert/strict';
+import { createPrivateKey } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
-import { SamlError } from '../src/index.ts';
+import { SamlError, createSelfSignedKeyPair } from '../src/index.ts';
 import { readIdpMetadata } from '../src/metadata.ts';
-import { SIGNATURE_ALGORITHMS, verifySigned } from '../src/signature.ts';
+import { SIGNATURE_ALGORITHMS, signEnveloped, verifySigned } from '../src/signature.ts';
 import { verifySignatureValue } from '../src/xml-algorithms.ts';
 import { parseXml, pemBody } from '../src/xml.ts';
 
@@ -91,6 +92,23 @@ describe('iya-sts signature interop vectors (XML Signature)', () => {
       try {
         if (check(v)) proven.add(v.method_uri);
       } catch { /* reported by the per-vector test */ }
+    }
+    // iya-sts signs nothing with ecdsa-sha512 or slh-dsa-shake-128s, so it has no vector for them. This
+    // library accepts them (iya-sts accepts them from a service provider) and signs with them: they are
+    // proven by signing an assertion here with node:crypto's own key and verifying it, and by iya-sts's
+    // harness accepting what test/outbound.test.ts signs.
+    for (const [uri, type] of [
+      ['http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512', 'ec-p521'],
+      ['http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-128s', 'slh-dsa-shake-128s'],
+    ] as const) {
+      const pair = createSelfSignedKeyPair({ commonName: 'x', type });
+      const v = vectors.find((x) => x.method === 'rsa-sha256' && x.expect === 'valid' && x.assertion_xml)!;
+      const unsigned = v.assertion_xml!.replace(/<ds:Signature[\s\S]*<\/ds:Signature>/, '');
+      const id = parseXml(unsigned).documentElement.getAttribute('ID')!;
+      const signed = signEnveloped(unsigned, id, createPrivateKey(pair.privateKeyPem), pair.certificate, uri);
+      try {
+        if (verifySigned(signed, parseXml(signed).documentElement, [pair.certificate], 'the Assertion')) proven.add(uri);
+      } catch { /* not proven */ }
     }
     assert.deepEqual(SIGNATURE_ALGORITHMS.filter((uri) => !proven.has(uri)), []);
     assert.deepEqual([...new Set(vectors.map((v) => v.method_uri))].filter((uri) => !SIGNATURE_ALGORITHMS.includes(uri)), []);

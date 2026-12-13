@@ -15,7 +15,7 @@
 import type { KeyObject, X509Certificate } from 'node:crypto';
 import { SignedXml } from 'xml-crypto';
 import { SamlError } from './errors.ts';
-import { DIGEST_METHODS, SIGNATURE_METHODS, useVerificationAlgorithms } from './xml-algorithms.ts';
+import { DIGEST_METHODS, SIGNATURE_METHODS, digestMethodFor, useSigningAlgorithms, useVerificationAlgorithms } from './xml-algorithms.ts';
 import { NS, attr, child, children, serialize } from './xml.ts';
 
 const EXC_C14N = 'http://www.w3.org/2001/10/xml-exc-c14n#';
@@ -32,7 +32,6 @@ const TRANSFORMS = new Set([ENVELOPED, EXC_C14N, EXC_C14N_COMMENTS, C14N]);
 const CANONICALIZATIONS = new Set([EXC_C14N, EXC_C14N_COMMENTS, C14N]);
 
 export const RSA_SHA256 = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256';
-const SHA256 = 'http://www.w3.org/2001/04/xmlenc#sha256';
 
 /** Whether `el` carries an enveloped signature as a direct child. */
 export function isSigned(el: Element): boolean {
@@ -61,7 +60,7 @@ export function verifySigned(xml: string, el: Element, certs: readonly X509Certi
   const c14n = algorithmOf(signedInfo, 'CanonicalizationMethod');
   if (!CANONICALIZATIONS.has(c14n)) throw new SamlError('signature', `${what}'s signature uses the canonicalization ${c14n || '(none)'}, which is refused`);
   const sigAlg = algorithmOf(signedInfo, 'SignatureMethod');
-  if (!SIGNATURE_ALGORITHMS.includes(sigAlg)) throw new SamlError('signature', `${what}'s signature uses ${sigAlg || '(none)'}, which is refused (accepted: RSA-SHA256/384/512, ECDSA-SHA256/384, ML-DSA-44/65/87, SLH-DSA-SHA2-128s; never SHA-1)`);
+  if (!SIGNATURE_ALGORITHMS.includes(sigAlg)) throw new SamlError('signature', `${what}'s signature uses ${sigAlg || '(none)'}, which is refused (accepted: RSA-SHA256/384/512, ECDSA-SHA256/384/512, ML-DSA-44/65/87, SLH-DSA-SHA2-128s, SLH-DSA-SHAKE-128s; never SHA-1)`);
   const refs = children(signedInfo, NS.ds, 'Reference');
   if (refs.length !== 1) throw new SamlError('signature', `${what}'s signature has ${refs.length} references; exactly one is accepted`);
   const ref = refs[0]!;
@@ -98,24 +97,28 @@ export function verifySigned(xml: string, el: Element, certs: readonly X509Certi
 }
 
 /**
- * Signs a message this service provider sends (an AuthnRequest on the POST binding, an ArtifactResolve)
- * with an enveloped RSA-SHA256 signature placed right after its `<saml:Issuer>`, where the schema wants it.
+ * Signs a message this service provider sends (an AuthnRequest on the POST binding, an ArtifactResolve,
+ * its metadata) with an enveloped signature placed right after its `<saml:Issuer>` (or first in the
+ * root, for metadata), where the schema wants it: exclusive C14N, one Reference to the root's ID, the
+ * method `signatureMethod` (from {@link signatureMethodFor}) and the digest {@link digestMethodFor} pairs with it.
  */
-export function signEnveloped(xml: string, id: string, key: KeyObject, certificate: X509Certificate): string {
+export function signEnveloped(xml: string, id: string, key: KeyObject, certificate: X509Certificate, signatureMethod = RSA_SHA256): string {
   const sig = new SignedXml({
     privateKey: key.export({ type: 'pkcs8', format: 'pem' }),
     publicCert: certificate.toString(),
-    signatureAlgorithm: RSA_SHA256,
+    signatureAlgorithm: signatureMethod,
     canonicalizationAlgorithm: EXC_C14N,
   });
+  useSigningAlgorithms(sig);
   sig.addReference({
     xpath: `/*[@ID='${id}']`,
     transforms: [ENVELOPED, EXC_C14N],
-    digestAlgorithm: SHA256,
+    digestAlgorithm: digestMethodFor(signatureMethod),
   });
+  const issuerFirst = /^<\?xml[^>]*>\s*<[^>]*EntityDescriptor\b/.test(xml) || /^<[^>]*EntityDescriptor\b/.test(xml);
   sig.computeSignature(xml, {
     prefix: 'ds',
-    location: { reference: "/*/*[local-name(.)='Issuer']", action: 'after' },
+    location: issuerFirst ? { reference: '/*', action: 'prepend' } : { reference: "/*/*[local-name(.)='Issuer']", action: 'after' },
   });
   return sig.getSignedXml();
 }

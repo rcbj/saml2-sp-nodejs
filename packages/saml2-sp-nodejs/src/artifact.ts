@@ -38,6 +38,8 @@ export interface ResolveInput {
   idpCertificates: readonly X509Certificate[];
   key: KeyObject;
   certificate: X509Certificate;
+  /** The ArtifactResolve's SignatureMethod URI (from the SP key). Default rsa-sha256. */
+  signatureMethod?: string;
   tls: BackChannelOptions;
 }
 
@@ -64,7 +66,7 @@ export async function resolveArtifact(input: ResolveInput): Promise<ResolvedArti
     + `<saml:Issuer>${escapeXml(input.entityId)}</saml:Issuer>`
     + `<samlp:Artifact>${escapeXml(input.artifact)}</samlp:Artifact>`
     + '</samlp:ArtifactResolve>';
-  const signed = signEnveloped(unsigned, id, input.key, input.certificate);
+  const signed = signEnveloped(unsigned, id, input.key, input.certificate, input.signatureMethod);
   const envelope = `<?xml version="1.0" encoding="UTF-8"?><soap:Envelope xmlns:soap="${NS.soap}"><soap:Body>${signed}</soap:Body></soap:Envelope>`;
 
   const answer = await send(location, {

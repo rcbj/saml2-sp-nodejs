@@ -12,7 +12,7 @@
 // It speaks no web framework: acs() takes the method, the URL and the parsed or raw form body, which
 // every framework (and node:http) has.
 
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolveArtifact } from './artifact.ts';
 import { postFormHtml, readPost, readRedirect, redirectQuery } from './bindings.ts';
@@ -192,13 +192,18 @@ export class ServiceProvider {
 
   /** This service provider's metadata. Serve it at the entityID, or give it to the identity provider. */
   metadata(): string {
-    return writeSpMetadata({
+    const xml = writeSpMetadata({
       entityId: this.config.entityId,
       acsUrl: this.config.acsUrl,
       certificate: this.config.certificate,
+      ...(this.config.decryptionCertificate ? { encryptionCertificate: this.config.decryptionCertificate } : {}),
+      allowCbc: this.config.allowCbcEncryption,
       wantAssertionsSigned: this.config.wantAssertionsSigned,
       ...(this.config.nameIdFormat ? { nameIdFormat: this.config.nameIdFormat } : {}),
+      ...(this.config.signMetadata ? { id: metadataId(this.config.entityId) } : {}),
     });
+    if (!this.config.signMetadata) return xml;
+    return signEnveloped(xml, metadataId(this.config.entityId), this.config.privateKey, this.config.certificate, this.config.signatureAlgorithm);
   }
 
   /** Builds a signed AuthnRequest. Send the browser where the answer says, and keep `id` with that browser. */
@@ -231,11 +236,11 @@ export class ServiceProvider {
       + '</samlp:AuthnRequest>';
 
     if (binding === 'redirect') {
-      const query = redirectQuery('SAMLRequest', xml, options.relayState, this.config.privateKey);
+      const query = redirectQuery('SAMLRequest', xml, options.relayState, this.config.privateKey, this.config.signatureAlgorithm);
       const url = `${destination}${destination.includes('?') ? '&' : '?'}${query}`;
       return { id, binding, responseBinding, url, xml };
     }
-    const signed = signEnveloped(xml, id, this.config.privateKey, this.config.certificate);
+    const signed = signEnveloped(xml, id, this.config.privateKey, this.config.certificate, this.config.signatureAlgorithm);
     const fields: Record<string, string> = { SAMLRequest: Buffer.from(signed, 'utf8').toString('base64') };
     if (options.relayState !== undefined) fields.RelayState = options.relayState;
     const html = postFormHtml(destination, fields, options.nonce ? { nonce: options.nonce } : {});
@@ -260,7 +265,8 @@ export class ServiceProvider {
       acsUrl: this.config.acsUrl,
       idpEntityId: idp.entityId,
       idpCertificates: idp.signingCertificates,
-      decryptionKey: this.config.privateKey,
+      decryptionKey: this.config.decryptionKey,
+      allowCbcEncryption: this.config.allowCbcEncryption,
       clockSkewMs: this.config.clockSkewMs,
       wantAssertionsSigned: this.config.wantAssertionsSigned,
       wantAssertionsEncrypted: this.config.wantAssertionsEncrypted,
@@ -279,6 +285,7 @@ export class ServiceProvider {
         idpCertificates: idp.signingCertificates,
         key: this.config.privateKey,
         certificate: this.config.certificate,
+        signatureMethod: this.config.signatureAlgorithm,
         tls: this.#tls,
       });
       const relayState = form.get('SAMLart') ? form.get('RelayState') : query.get('RelayState');
@@ -304,4 +311,9 @@ function formOf(body: AcsRequest['body']): URLSearchParams {
   const out = new URLSearchParams();
   for (const [k, v] of Object.entries(body)) if (typeof v === 'string') out.set(k, v);
   return out;
+}
+
+/** The metadata's ID when it is signed: stable for one entityID. */
+function metadataId(entityId: string): string {
+  return `_md-${createHash('sha256').update(entityId, 'utf8').digest('hex').slice(0, 32)}`;
 }
