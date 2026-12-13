@@ -6,7 +6,7 @@ A SAML 2.0 service provider for a traditional Node.js application, and a CAEP an
 
 Documentation: <https://rcbj.github.io/saml2-sp-nodejs/>. The license is the MIT License in `LICENSE`. The Business Source License used by iya-sts does not apply here.
 
-Node.js 24.8 or later. The package engines field says `>=24.8.0`: 24.8.0 is the oldest Node.js whose node:crypto verifies every signature algorithm on the list (24.7 ignores an ML-DSA context string and has no SLH-DSA). Continuous integration runs the suite with `docker build --target test` in the Node 26.13.1 image, and the `floor` job of `tests.yml` runs the same test stage on `node:24.8.0-alpine`. `.nvmrc` stays 24.22.1, the HTTP2Shell security release.
+Node.js 24.22.1 or later. The package engines field and `.nvmrc` say 24.22.1, the release that fixes HTTP2Shell (CVE-2026-111497). Node.js 24.8.0 is the oldest whose node:crypto verifies every signature algorithm on the list (24.7 ignores an ML-DSA context string and has no SLH-DSA). Continuous integration runs the suite with `docker build --target test` in the Node 26.13.1 image, and the `floor` job of `tests.yml` runs the same test stage on `node:24.22.1-alpine`. Do not lower the floor below either.
 
 Signature algorithms: every JWS and XML Signature algorithm the library verifies is in one "Signature algorithms" section, the same in the root `README.md`, `packages/saml2-sp-nodejs/README.md` (the site's reference page) and `docs/index.md`. `test/sig-interop.test.ts` and `test/sig-interop-xml.test.ts` hold it: each fails if `ALGS` (`src/ssf/jws.ts`) or `METHODS` (`src/xml-algorithms.ts`) lists an algorithm with no passing vector. Change the code, the vectors and the three sections together.
 
