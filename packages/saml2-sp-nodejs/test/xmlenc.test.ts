@@ -212,7 +212,8 @@ describe('the decryption key, the signing key and the metadata', () => {
       const md = sp.metadata();
       const enc = signs && type !== 'rsa' ? mlKem.certificate : certificate;
       for (const m of encryptionMethods(enc)) assert.ok(md.includes(`<md:EncryptionMethod Algorithm="${m}"/>`), `${type} ${m}`);
-      assert.doesNotMatch(md, /cbc/);
+      // Only the EncryptionMethod URIs: a base64 certificate can contain "cbc" by chance.
+      assert.doesNotMatch(md, /EncryptionMethod Algorithm="[^"]*cbc/);
       assert.match(md, /<md:KeyDescriptor use="signing">/);
       assert.equal((md.match(/<md:KeyDescriptor use="encryption">/g) ?? []).length, 1);
       const who = await signIn(sp, encryptXml(signedAssertion({ inResponseTo: '_r' }).xml, enc.publicKey));
