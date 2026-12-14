@@ -251,14 +251,17 @@ describe('a Response on HTTP-POST', () => {
     await rejects(post(sp, xml, '_r'), 'xml', /DOCTYPE/);
   });
 
-  it('decrypts an encrypted assertion (AES-GCM and AES-CBC, RSA-OAEP)', async () => {
+  it('decrypts an encrypted assertion (AES-GCM, and AES-CBC only with allowCbcEncryption; RSA-OAEP)', async () => {
     const sp = await ServiceProvider.create(config());
+    const cbcSp = await ServiceProvider.create(config({ allowCbcEncryption: true }));
     for (const cipher of ['aes-256-gcm', 'aes-128-cbc'] as const) {
       const a = signedAssertion({ inResponseTo: '_r' });
-      const who = await post(sp, responseXml({ inResponseTo: '_r', sign: true, assertion: encryptAssertion(a.xml, cipher) }), '_r');
+      const who = await post(cipher === 'aes-128-cbc' ? cbcSp : sp, responseXml({ inResponseTo: '_r', sign: true, assertion: encryptAssertion(a.xml, cipher) }), '_r');
       assert.equal(who.nameId, 'alice-1234', cipher);
       assert.equal(who.encrypted, true);
     }
+    const c = signedAssertion({ inResponseTo: '_r' });
+    await rejects(post(sp, responseXml({ inResponseTo: '_r', sign: true, assertion: encryptAssertion(c.xml, 'aes-128-cbc') }), '_r'), 'decryption', /^the encrypted XML could not be decrypted$/);
     // RSA-OAEP with SHA-256 and MGF1-SHA-256 (XML Encryption 1.1), what the demo asks iya-sts for.
     const a = signedAssertion({ inResponseTo: '_r' });
     assert.equal((await post(sp, responseXml({ inResponseTo: '_r', assertion: encryptAssertion(a.xml, 'aes-256-gcm', 'oaep256') }), '_r')).nameId, 'alice-1234');

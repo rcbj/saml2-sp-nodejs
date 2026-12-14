@@ -18,7 +18,7 @@
     "version:sync": "node scripts/version.mjs --sync-manifests"
   },
   "engines": {
-    "node": ">=22.18.0"
+    "node": ">=24.22.1"
   },
   "license": "MIT",
   "author": "Iya CyberSecurity Solutions, LLC"

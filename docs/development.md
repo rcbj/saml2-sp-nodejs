@@ -17,6 +17,7 @@ The library's tests run with `node:test` on the TypeScript sources directly, aga
 - the configuration, the IdP metadata, and this service provider's metadata;
 - the AuthnRequest on both bindings, with its signature verified independently;
 - the Response on HTTP-POST: signed Response, signed assertion, neither, an altered assertion, another key, three signature-wrapping attacks, audience, recipient, expiry, destination, issuer, `InResponseTo`, unsolicited, replay, a non-success status, a DOCTYPE;
+- signature algorithms: iya-sts's interop vectors (`test/fixtures/sig-interop`), every XML SignatureMethod and every SET algorithm, valid and tampered, and the allow-lists held to what the vectors prove;
 - encryption: AES-GCM and AES-CBC, RSA-OAEP with SHA-1 and SHA-256, an altered ciphertext, `EncryptedAttribute`, and `wantAssertionsEncrypted`;
 - HTTP-Redirect: the query signature, another key, a changed RelayState;
 - HTTP-Artifact: resolution on GET and POST, an artifact already used, an artifact from another identity provider;
@@ -24,13 +25,13 @@ The library's tests run with `node:test` on the TypeScript sources directly, aga
 
 `npm run build` compiles `src/*.ts` to `dist/*.js` and `dist/*.d.ts` with TypeScript 7, strict.
 
-Node.js 22.18 or later is required for the TypeScript sources to run as they are; the published package is JavaScript and runs on Node 22.12 or later.
+Node.js 24.22.1 or later is required (`engines` `>=24.22.1`): it is the release that fixes HTTP2Shell (CVE-2026-111497), and it runs the TypeScript sources as they are. Node.js 24.8 is the oldest whose node:crypto verifies every signature algorithm the library accepts. The `floor` job in `tests.yml` runs the suite on `node:24.22.1-alpine`.
 
 ## Continuous integration
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `tests.yml` | every push and pull request | `docker build --target test` (the suite, the build, the manifests check), then builds the demo image and checks its pages, headers and metadata |
+| `tests.yml` | every push and pull request | `docker build --target test` (the suite, the build, the manifests check); the same test stage on `node:24.22.1-alpine`, the engines floor; then builds the demo image and checks its pages, headers and metadata |
 | `npm-publish.yml` | pushes to `main` and `develop` that change the package | tests, stamps the version, packs and publishes to npm with provenance |
 | `pages.yml` | pushes to `main` that change the docs or the source | builds this site and the TypeDoc reference |
 

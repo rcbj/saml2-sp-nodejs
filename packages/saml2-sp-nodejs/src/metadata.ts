@@ -6,6 +6,7 @@
 // provider's own, which is how the identity provider learns everything about it in one document.
 
 import { X509Certificate } from 'node:crypto';
+import { contentCiphers, keyMethodsFor } from './encryption.ts';
 import { SamlError } from './errors.ts';
 import { BINDING, NS, attr, children, descendants, escapeXml, parseXml, pemBody, text, toPem } from './xml.ts';
 
@@ -93,20 +94,29 @@ export function readIdpMetadata(xml: string, entityId?: string): IdpMetadata {
   };
 }
 
-const ENCRYPTION_METHODS = [
-  'http://www.w3.org/2009/xmlenc11#aes256-gcm',
-  'http://www.w3.org/2009/xmlenc11#aes128-gcm',
-  'http://www.w3.org/2009/xmlenc11#rsa-oaep',
-  'http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p',
-];
+/**
+ * What the metadata's encryption key advertises: exactly what `decryptElement` accepts with this key:
+ * the content ciphers (AES-GCM, and AES-CBC only when `allowCbcEncryption` is on), then the key
+ * transport, agreement or KEM for the key's type (RSA-OAEP; ECDH-ES with AES-KW; the key's ML-KEM).
+ */
+export function encryptionMethods(certificate: X509Certificate, allowCbc = false): string[] {
+  return [...contentCiphers(allowCbc), ...keyMethodsFor(certificate.publicKey)];
+}
 
 /** What goes into this service provider's metadata. */
 export interface SpMetadataInput {
   entityId: string;
   acsUrl: string;
+  /** The signing certificate. */
   certificate: X509Certificate;
+  /** The encryption certificate; none means no encryption key is published. */
+  encryptionCertificate?: X509Certificate;
+  /** Whether AES-CBC content is accepted (`allowCbcEncryption`), so advertised. */
+  allowCbc?: boolean;
   nameIdFormat?: string;
   wantAssertionsSigned: boolean;
+  /** An ID for the EntityDescriptor, when the metadata is to be signed. */
+  id?: string;
 }
 
 /**
@@ -114,20 +124,22 @@ export interface SpMetadataInput {
  * on all three response bindings at the same URL (index 0 POST, the default; 1 Redirect; 2 Artifact).
  */
 export function writeSpMetadata(input: SpMetadataInput): string {
-  const cert = pemBody(input.certificate.toString());
-  const keyInfo = `<ds:KeyInfo><ds:X509Data><ds:X509Certificate>${cert}</ds:X509Certificate></ds:X509Data></ds:KeyInfo>`;
+  const keyInfo = (c: X509Certificate) => `<ds:KeyInfo><ds:X509Data><ds:X509Certificate>${pemBody(c.toString())}</ds:X509Certificate></ds:X509Data></ds:KeyInfo>`;
   // The encryption key names what this service provider decrypts, strongest first (Metadata 2.4.1.1):
   // an identity provider that reads them picks from these, and never PKCS#1 v1.5.
-  const methods = ENCRYPTION_METHODS.map((m) => `\n      <md:EncryptionMethod Algorithm="${m}"/>`).join('');
-  const key = (use: string) => `    <md:KeyDescriptor use="${use}">
-      ${keyInfo}${use === 'encryption' ? methods : ''}
+  const enc = input.encryptionCertificate;
+  const methods = enc ? encryptionMethods(enc, input.allowCbc).map((m) => `\n      <md:EncryptionMethod Algorithm="${m}"/>`).join('') : '';
+  const signing = `    <md:KeyDescriptor use="signing">
+      ${keyInfo(input.certificate)}
     </md:KeyDescriptor>`;
+  const encryption = enc ? `\n    <md:KeyDescriptor use="encryption">
+      ${keyInfo(enc)}${methods}
+    </md:KeyDescriptor>` : '';
   const acs = escapeXml(input.acsUrl);
   return `<?xml version="1.0" encoding="UTF-8"?>
-<md:EntityDescriptor xmlns:md="${NS.md}" xmlns:ds="${NS.ds}" entityID="${escapeXml(input.entityId)}">
+<md:EntityDescriptor xmlns:md="${NS.md}" xmlns:ds="${NS.ds}"${input.id ? ` ID="${input.id}"` : ''} entityID="${escapeXml(input.entityId)}">
   <md:SPSSODescriptor protocolSupportEnumeration="${NS.samlp}" AuthnRequestsSigned="true" WantAssertionsSigned="${input.wantAssertionsSigned}">
-${key('signing')}
-${key('encryption')}${input.nameIdFormat ? `\n    <md:NameIDFormat>${escapeXml(input.nameIdFormat)}</md:NameIDFormat>` : ''}
+${signing}${encryption}${input.nameIdFormat ? `\n    <md:NameIDFormat>${escapeXml(input.nameIdFormat)}</md:NameIDFormat>` : ''}
     <md:AssertionConsumerService Binding="${BINDING.post}" Location="${acs}" index="0" isDefault="true"/>
     <md:AssertionConsumerService Binding="${BINDING.redirect}" Location="${acs}" index="1"/>
     <md:AssertionConsumerService Binding="${BINDING.artifact}" Location="${acs}" index="2"/>

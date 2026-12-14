@@ -141,6 +141,10 @@ Every key, certificate and secret the demo and its install script use, with who 
 
 The PEP's credential is the same in both: a certified key and a DPoP-bound token. The receiver's realm-issued TLS client certificate is checked the same way. The install script's `--idp` is the realm URL (`https://host/realm/<id>` or the default realm).
 
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+
 ## License
 
 MIT © 2026 Iya CyberSecurity Solutions, LLC. See [LICENSE](LICENSE).

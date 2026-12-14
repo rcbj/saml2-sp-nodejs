@@ -7,7 +7,9 @@
 import { createPrivateKey, X509Certificate, type KeyObject } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
+import { decryptionKeyProblem } from './encryption.ts';
 import { SamlError } from './errors.ts';
+import { signatureMethodFor } from './xml-algorithms.ts';
 import { pepSection } from './pep/saml-pep.ts';
 
 export type RequestBinding = 'redirect' | 'post';
@@ -31,10 +33,33 @@ export interface SamlConfig {
   entityId: string;
   /** The assertion consumer service: where the identity provider sends the browser back. */
   acsUrl: string;
-  /** The RSA private key every request is signed with (and encrypted assertions decrypted with): a PEM file path, or the PEM. */
+  /**
+   * The private key every request is signed with: a PEM file path, or the PEM. RSA (2048 bits or more;
+   * iya-sts in product wants 3072), EC P-256/P-384/P-521, ML-DSA-44/65/87, SLH-DSA-SHA2-128s or
+   * SLH-DSA-SHAKE-128s. An RSA key also decrypts, unless `decryptionKey` is set.
+   */
   privateKey: string;
-  /** The certificate for that key: a PEM file path, or the PEM. */
+  /** The certificate for that key: a PEM file path, or the PEM. Published as the signing key. */
   certificate: string;
+  /**
+   * The XML Signature method requests are signed with: a URI or its name (`rsa-sha384`, `ecdsa-sha512`,
+   * `ml-dsa-65`). Default: from the key (RSA rsa-sha256; EC the curve's ECDSA hash; ML-DSA and SLH-DSA
+   * their own). It must fit the key.
+   */
+  signatureAlgorithm?: string;
+  /**
+   * The key encrypted assertions are decrypted with, when it is not the RSA `privateKey`: RSA (2048 bits
+   * or more), EC P-256/P-384/P-521 (ECDH-ES), or ML-KEM-512/768/1024. A PEM file path, or the PEM. Goes
+   * with `decryptionCertificate`, which the metadata publishes as the encryption key. iya-sts refuses
+   * metadata whose encryption key is EC until rcbj/iya-sts#2710.
+   */
+  decryptionKey?: string;
+  /** The certificate for `decryptionKey`. */
+  decryptionCertificate?: string;
+  /** Accept AES-CBC encrypted content (unauthenticated), and advertise it. Default false: AES-GCM only. */
+  allowCbcEncryption?: boolean;
+  /** Sign this service provider's metadata (enveloped, with `privateKey`). Default false. */
+  signMetadata?: boolean;
   /** The identity provider's metadata: an http(s) URL, a file path, or the XML itself. */
   idpMetadata: string;
   /** The binding the AuthnRequest is sent on. Default `redirect`. */
@@ -88,6 +113,14 @@ export interface ResolvedConfig {
   /** The private key's PEM, for the PEP's thumbprint check. It is not logged. */
   privateKeyPem: string;
   certificate: X509Certificate;
+  /** The SignatureMethod URI requests are signed with. */
+  signatureAlgorithm: string;
+  /** The key encrypted content is decrypted with: `decryptionKey`, else an RSA `privateKey`. */
+  decryptionKey?: KeyObject;
+  /** Its certificate, published as the encryption key. */
+  decryptionCertificate?: X509Certificate;
+  allowCbcEncryption: boolean;
+  signMetadata: boolean;
   idpMetadata: string;
   requestBinding: RequestBinding;
   responseBinding: ResponseBinding;
@@ -157,8 +190,41 @@ export function resolveConfig(config: SamlConfig, baseDir = process.cwd()): Reso
     if (err instanceof SamlError) throw err;
     throw new SamlError('config', `the private key or certificate cannot be read: ${(err as Error).message}`, { cause: err });
   }
-  if (privateKey.asymmetricKeyType !== 'rsa') throw new SamlError('config', `the private key is ${privateKey.asymmetricKeyType}; an RSA key is required`);
+  if (privateKey.asymmetricKeyType === 'rsa' && (privateKey.asymmetricKeyDetails?.modulusLength ?? 0) < 2048) {
+    throw new SamlError('config', `the private key is RSA of ${privateKey.asymmetricKeyDetails?.modulusLength} bits; at least 2048 are required`);
+  }
+  let signatureAlgorithm: string;
+  try {
+    signatureAlgorithm = signatureMethodFor(privateKey, config.signatureAlgorithm);
+  } catch (err) {
+    throw new SamlError('config', (err as Error).message, { cause: err });
+  }
   if (!certificate.checkPrivateKey(privateKey)) throw new SamlError('config', 'the certificate is not for the private key');
+  let decryptionKey: KeyObject | undefined;
+  let decryptionCertificate: X509Certificate | undefined;
+  if ((config.decryptionKey === undefined) !== (config.decryptionCertificate === undefined)) {
+    throw new SamlError('config', 'decryptionKey and decryptionCertificate go together: give both or neither');
+  }
+  if (config.decryptionKey !== undefined && config.decryptionCertificate !== undefined) {
+    try {
+      decryptionKey = createPrivateKey(material(config.decryptionKey, baseDir, 'decryptionKey'));
+      decryptionCertificate = new X509Certificate(material(config.decryptionCertificate, baseDir, 'decryptionCertificate'));
+    } catch (err) {
+      if (err instanceof SamlError) throw err;
+      throw new SamlError('config', `the decryption key or certificate cannot be read: ${(err as Error).message}`, { cause: err });
+    }
+    const problem = decryptionKeyProblem(decryptionKey);
+    if (problem) throw new SamlError('config', `decryptionKey cannot decrypt assertions: ${problem}`);
+    if (!decryptionCertificate.checkPrivateKey(decryptionKey)) throw new SamlError('config', 'decryptionCertificate is not for decryptionKey');
+  } else if (privateKey.asymmetricKeyType === 'rsa') {
+    // An RSA signing key decrypts too, as before. An EC one does not by default: its certificate in the
+    // metadata as an encryption key makes iya-sts refuse the metadata (rcbj/iya-sts#2710).
+    decryptionKey = privateKey;
+    decryptionCertificate = certificate;
+  }
+  if (config.wantAssertionsEncrypted && !decryptionKey) {
+    throw new SamlError('config', 'wantAssertionsEncrypted needs a decryption key: decryptionKey and decryptionCertificate, or an RSA privateKey');
+  }
   if (typeof config.idpMetadata !== 'string' || !config.idpMetadata.trim()) throw new SamlError('config', 'idpMetadata is required');
   let idpMetadata = config.idpMetadata.trim();
   if (!/^https?:\/\//.test(idpMetadata) && !idpMetadata.startsWith('<')) {
@@ -177,6 +243,10 @@ export function resolveConfig(config: SamlConfig, baseDir = process.cwd()): Reso
     privateKey,
     privateKeyPem,
     certificate,
+    signatureAlgorithm,
+    ...(decryptionKey && decryptionCertificate ? { decryptionKey, decryptionCertificate } : {}),
+    allowCbcEncryption: config.allowCbcEncryption ?? false,
+    signMetadata: config.signMetadata ?? false,
     idpMetadata,
     requestBinding: oneOf(config.requestBinding, ['redirect', 'post'] as const, 'redirect', 'requestBinding'),
     responseBinding: oneOf(config.responseBinding, ['post', 'redirect', 'artifact'] as const, 'post', 'responseBinding'),

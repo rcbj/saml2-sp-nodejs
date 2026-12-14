@@ -118,3 +118,8 @@ export function toPem(base64: string): string {
   const body = base64.replace(/\s+/g, '');
   return `-----BEGIN CERTIFICATE-----\n${body.replace(/(.{64})/g, '$1\n').replace(/\n$/, '')}\n-----END CERTIFICATE-----\n`;
 }
+
+/** Whether `el` is the element `ns`:`local`. */
+export function is(el: Element | undefined, ns: string, local: string): boolean {
+  return !!el && el.namespaceURI === ns && el.localName === local;
+}

@@ -13,14 +13,18 @@ import { dirname, isAbsolute, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolveConfig, type SamlConfig } from './config.ts';
 import { ServiceProvider } from './service-provider.ts';
-import { createSelfSignedKeyPair } from './x509.ts';
+import { KEY_TYPES, createSelfSignedKeyPair, type KeyType } from './x509.ts';
 
 export const USAGE = `Usage:
-  saml2-sp-nodejs generate-keys --config <saml.json> [--cn <name>] [--days <n>] [--bits <n>] [--force]
-  saml2-sp-nodejs generate-keys --key <file> --cert <file> [--cn <name>] [--days <n>] [--bits <n>] [--force]
-      A new RSA key and a self-signed certificate, written where the configuration's privateKey and
-      certificate point (or to --key and --cert). Refuses to replace existing files without --force.
-      The common name defaults to the host of the configuration's entityId.
+  saml2-sp-nodejs generate-keys --config <saml.json> [--cn <name>] [--days <n>] [--bits <n>] [--type <type>] [--force]
+  saml2-sp-nodejs generate-keys --key <file> --cert <file> [--cn <name>] [--days <n>] [--bits <n>] [--type <type>] [--force]
+      A new key and a certificate, written where the configuration's privateKey and certificate point
+      (decryptionKey and decryptionCertificate for an ml-kem type), or to --key and --cert. Refuses to
+      replace existing files without --force. --type: rsa (the default; --bits 2048, 3072 or 4096),
+      ec-p256, ec-p384, ec-p521, ml-dsa-44, ml-dsa-65, ml-dsa-87, slh-dsa-sha2-128s,
+      slh-dsa-shake-128s (signing keys, self-signed), or ml-kem-512, ml-kem-768, ml-kem-1024 (decryption
+      keys; the certificate is signed by a throwaway RSA key). The common name defaults to the host of
+      the configuration's entityId.
 
   saml2-sp-nodejs metadata --config <saml.json> [--out <file>]
       This service provider's SAML metadata, from the configuration and its certificate: give it to the
@@ -50,7 +54,7 @@ export function parseArgs(argv: readonly string[]): { command: string | undefine
 const str = (v: string | true | undefined) => (typeof v === 'string' ? v : undefined);
 
 /** Where generate-keys writes, from --key/--cert or from the configuration file's own paths. */
-export function keyPaths(args: Args): { key: string; cert: string; commonName: string } {
+export function keyPaths(args: Args, decryption = false): { key: string; cert: string; commonName: string } {
   const configPath = str(args.config);
   let key = str(args.key);
   let cert = str(args.cert);
@@ -62,8 +66,8 @@ export function keyPaths(args: Args): { key: string; cert: string; commonName: s
       if (!p || p.includes('-----BEGIN ')) throw new Error(`${configPath}'s ${what} must be a file path for generate-keys to write to`);
       return isAbsolute(p) ? p : resolve(base, p);
     };
-    key ??= at(raw.privateKey, 'privateKey');
-    cert ??= at(raw.certificate, 'certificate');
+    key ??= decryption ? at(raw.decryptionKey, 'decryptionKey') : at(raw.privateKey, 'privateKey');
+    cert ??= decryption ? at(raw.decryptionCertificate, 'decryptionCertificate') : at(raw.certificate, 'certificate');
     if (!commonName && raw.entityId) {
       try {
         commonName = new URL(raw.entityId).host;
@@ -83,7 +87,9 @@ export async function main(argv: readonly string[] = process.argv.slice(2), out:
     return;
   }
   if (command === 'generate-keys') {
-    const { key, cert, commonName } = keyPaths(args);
+    const type = str(args.type) ?? 'rsa';
+    if (!(KEY_TYPES as readonly string[]).includes(type)) throw new Error(`--type must be one of ${KEY_TYPES.join(', ')}`);
+    const { key, cert, commonName } = keyPaths(args, type.startsWith('ml-kem-'));
     if (!args.force && (existsSync(key) || existsSync(cert))) {
       throw new Error(`${existsSync(key) ? key : cert} already exists; pass --force to replace the key pair.\n`
         + 'Replacing it means giving the identity provider the new metadata before the next sign-in.');
@@ -92,7 +98,8 @@ export async function main(argv: readonly string[] = process.argv.slice(2), out:
     const bits = str(args.bits) ? Number(args.bits) : undefined;
     if (days !== undefined && !(Number.isInteger(days) && days > 0)) throw new Error('--days must be a positive whole number');
     if (bits !== undefined && ![2048, 3072, 4096].includes(bits)) throw new Error('--bits must be 2048, 3072 or 4096');
-    const pair = createSelfSignedKeyPair({ commonName, ...(days ? { days } : {}), ...(bits ? { bits } : {}) });
+    if (bits !== undefined && type !== 'rsa') throw new Error('--bits is for an RSA key');
+    const pair = createSelfSignedKeyPair({ commonName, type: type as KeyType, ...(days ? { days } : {}), ...(bits ? { bits } : {}) });
     mkdirSync(dirname(key), { recursive: true });
     mkdirSync(dirname(cert), { recursive: true });
     writeFileSync(key, pair.privateKeyPem, { mode: 0o600 });

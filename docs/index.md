@@ -8,8 +8,8 @@ A **SAML 2.0 service provider** for **server-side** Node.js applications: the tr
 
 - **Signed AuthnRequests**, always: on HTTP-Redirect (a query-string signature) or HTTP-POST (an enveloped signature).
 - **Responses on all three bindings**: HTTP-POST, HTTP-Artifact (the artifact resolved with a signed `ArtifactResolve` over SOAP, so the Response never passes through the browser), and HTTP-Redirect.
-- **Strict validation**: signatures only against the identity provider's own metadata certificates, read from what was signed (no signature wrapping), audience, recipient, time window, `InResponseTo`, and each assertion accepted once.
-- **Encryption**: `EncryptedAssertion`, `EncryptedID` and `EncryptedAttribute` decrypted with `node:crypto` (AES-GCM/CBC, RSA-OAEP; PKCS#1 v1.5 refused), and an option that refuses a plaintext assertion.
+- **Strict validation**: signatures only against the identity provider's own metadata certificates (every method under [Signature algorithms](algorithms.md#signature-algorithms)), read from what was signed (no signature wrapping), audience, recipient, time window, `InResponseTo`, and each assertion accepted once.
+- **Encryption**: `EncryptedAssertion`, `EncryptedID` and `EncryptedAttribute` decrypted with `node:crypto`, and an option that refuses a plaintext assertion; the exact algorithms are under [Encryption algorithms](algorithms.md#encryption-algorithms).
 - **Metadata both ways**: this service provider's written from its configuration, the identity provider's read from a file or a URL.
 
 It is TypeScript and works from JavaScript, needs no web framework, and depends on [`xml-crypto`](https://github.com/node-saml/xml-crypto), [`@xmldom/xmldom`](https://github.com/xmldom/xmldom), and, optionally, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) (an optional peer dependency pinned to a commit) when a `pep` section is present. It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/saml2-sso.html)'s SAML 2.0 identity provider.
@@ -23,6 +23,10 @@ npm install saml2-sp-nodejs
 ## Plain http is for loopback only
 
 The library fetches the identity provider's metadata (when `idpMetadata` is a URL), resolves artifacts at the metadata's `ArtifactResolutionService`, and calls the Shared Signals transmitter. Each of these uses https. A plain `http://` URL is refused before any connection, with a `SamlError` of that fetch's code (`metadata`, `artifact`, `ssf`) naming only the scheme and host, unless the host is loopback: `127.0.0.0/8`, `::1` or `localhost`. A URL with userinfo is never treated as loopback, and a URL holding whitespace or a control character is refused outright, so no two URL parsers can disagree about its host. Redirects are never followed. There is no setting to allow it. Your own entityID and ACS URL may be http; they are never fetched.
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](algorithms.md).
 
 ## Where to read
 

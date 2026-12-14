@@ -1,6 +1,6 @@
 # saml2-sp-nodejs
 
-A **SAML 2.0 service provider** for server-side Node.js applications: signed AuthnRequests, and Responses received on **HTTP-POST**, **HTTP-Redirect** or **HTTP-Artifact**, validated strictly, with encrypted assertions decrypted. Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 22.12+). Runtime dependencies: [`xml-crypto`](https://github.com/node-saml/xml-crypto), [`@xmldom/xmldom`](https://github.com/xmldom/xmldom), and, optionally, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs): an optional peer dependency pinned to a commit, which you install to enable the embedded PEP and which is loaded only when a `pep` section is present (without it a `pep` section is refused). Everything else is `node:crypto`, `node:zlib` and `node:https`.
+A **SAML 2.0 service provider** for server-side Node.js applications: signed AuthnRequests, and Responses received on **HTTP-POST**, **HTTP-Redirect** or **HTTP-Artifact**, validated strictly, with encrypted assertions decrypted. Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 24.22.1+). Runtime dependencies: [`xml-crypto`](https://github.com/node-saml/xml-crypto), [`@xmldom/xmldom`](https://github.com/xmldom/xmldom), and, optionally, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs): an optional peer dependency pinned to a commit, which you install to enable the embedded PEP and which is loaded only when a `pep` section is present (without it a `pep` section is refused). Everything else is `node:crypto`, `node:zlib` and `node:https`.
 
 **Documentation:** <https://rcbj.github.io/saml2-sp-nodejs/> (guide, Shared Signals handlers, API reference)
 
@@ -37,7 +37,7 @@ res.end(sp.metadata());
 From JavaScript it is the same without the types:
 
 ```js
-const { ServiceProvider } = await import('saml2-sp-nodejs');   // or require('saml2-sp-nodejs') on Node 22.12+
+const { ServiceProvider } = await import('saml2-sp-nodejs');   // or require('saml2-sp-nodejs') on Node 24.22.1+
 ```
 
 ## The configuration
@@ -56,7 +56,11 @@ const { ServiceProvider } = await import('saml2-sp-nodejs');   // or require('sa
 |---|---|---|
 | `entityId` | required | This service provider's entityID. |
 | `acsUrl` | required | The assertion consumer service, where the browser comes back. |
-| `privateKey`, `certificate` | required | The RSA key every request is signed with (and encrypted assertions decrypted with), and its certificate. A file path, relative to the configuration file, or the PEM itself. |
+| `privateKey`, `certificate` | required | The key every request is signed with, and its certificate: RSA (2048 bits or more), EC P-256/P-384/P-521, ML-DSA-44/65/87, SLH-DSA-SHA2-128s or SLH-DSA-SHAKE-128s (see [Signed by the library](../../docs/algorithms.md#signed-by-the-library)). An RSA key also decrypts unless `decryptionKey` is set. A file path, relative to the configuration file, or the PEM itself. |
+| `signatureAlgorithm` | from the key | The XML Signature method, a URI or its name (`rsa-sha384`, `ecdsa-sha512`, `ml-dsa-65`). Must fit the key. |
+| `decryptionKey`, `decryptionCertificate` | the RSA `privateKey` | The key encrypted assertions are decrypted with, and its certificate (published as the encryption key): RSA (2048 bits or more), EC P-256/P-384/P-521, or ML-KEM-512/768/1024. Both or neither. iya-sts refuses metadata with an EC encryption key until rcbj/iya-sts#2710. |
+| `allowCbcEncryption` | `false` | Decrypt AES-CBC content (unauthenticated) as well as AES-GCM, and advertise it. |
+| `signMetadata` | `false` | Sign the metadata with `privateKey`. |
 | `idpMetadata` | required | The identity provider's metadata: a file path, an `https` URL (plain `http` only to a loopback host), or the XML. Its entityID, endpoints and signing certificates are read from it. |
 | `requestBinding` | `redirect` | The AuthnRequest's binding: `redirect` (query-string signature) or `post` (enveloped signature). |
 | `responseBinding` | `post` | The binding the Response is asked for on: `post`, `artifact` or `redirect`. |
@@ -79,7 +83,7 @@ const { ServiceProvider } = await import('saml2-sp-nodejs');   // or require('sa
 Every Response, whichever binding brought it:
 
 - **No DOCTYPE**, and no two elements sharing an ID, which is how a signature is made to point at the wrong element.
-- **Signatures against the identity provider's own certificates, from its metadata**, never against a certificate the message carries. RSA-SHA256/384/512 only; SHA-1 is refused. A signature must be an enveloped signature of its own parent: one reference, to the parent's ID, with only the enveloped and canonicalization transforms.
+- **Signatures against the identity provider's own certificates, from its metadata**, never against a certificate the message carries. The methods, and the key each needs, are under [Signature algorithms](../../docs/algorithms.md#signature-algorithms). A signature must be an enveloped signature of its own parent: one reference, to the parent's ID, with only the enveloped and canonicalization transforms.
 - **What was signed is what is read.** Once a signature verifies, the element is parsed from the XML that was signed, never from the document it arrived in, so a forged element placed beside the signed one is not seen.
 - **The Response**: Version 2.0, the identity provider as Issuer, `Destination` equal to the ACS (required when the Response is signed), `InResponseTo` one of the requests this browser has outstanding, status `Success` (otherwise a `status` error with the codes).
 - **Exactly one assertion**, decrypted if it is encrypted, signed by default.
@@ -96,9 +100,9 @@ Every Response, whichever binding brought it:
 
 The AuthnRequest goes on HTTP-Redirect or HTTP-POST. SAML has no artifact binding an identity provider accepts a request on in practice, and **no encrypted AuthnRequest**: a request is signed, and TLS keeps it confidential.
 
-## Encryption
+## Signature and encryption algorithms
 
-`EncryptedAssertion`, `EncryptedID` and `EncryptedAttribute` are decrypted with `node:crypto`: AES-GCM or AES-CBC content, the key wrapped with RSA-OAEP (`rsa-oaep-mgf1p`, or XML Encryption 1.1 `rsa-oaep` with one hash for digest and MGF1). **RSA PKCS#1 v1.5 key transport is refused** (it is the padding oracle XML Encryption was broken with). The metadata publishes the encryption key and the algorithms accepted. Set `wantAssertionsEncrypted` to refuse a plaintext assertion.
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](../../docs/algorithms.md).
 
 ## Shared Signals: CAEP and RISC
 
@@ -130,7 +134,7 @@ await signals.untrack(session.id);
 ```
 
 - **One stream, found or created.** `start()` reads `/.well-known/ssf-configuration`. It reuses the application's poll stream (`GET` on the configuration endpoint lists the caller's streams) or creates one, then polls.
-- **Every SET is verified before anything acts on it**: the signature against the transmitter's JWKS (RS, PS, ES, EdDSA; the key chosen by `kid`, never from the token), `iss`, `aud` (the stream's), `typ` and `jti`. A SET is acknowledged only once handled. One it refuses is reported in `setErrs` and changes nothing.
+- **Every SET is verified before anything acts on it**: the signature against the transmitter's JWKS (any algorithm under [Signature algorithms](../../docs/algorithms.md#signature-algorithms); the key is chosen by `kid`, never from the token, and must fit the algorithm), `iss`, `aud` (the stream's), `typ` and `jti`. A SET is acknowledged only once handled. One it refuses is reported in `setErrs` and changes nothing.
 - **Matching events to sessions.** `track()` records three things from the SAML login:
   - the person's subject, read from `subjectAttribute`, which defaults to iya-sts's (and AD FS's) `nameidentifier` claim and holds `urn:uuid:…`;
   - their email address;
