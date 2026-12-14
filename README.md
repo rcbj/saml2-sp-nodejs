@@ -15,6 +15,11 @@ It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/saml2-ss
 | [`scripts/live_authzen.py`](scripts/live_authzen.py) | Host Python. Compares `central` and `local` against the AuthZEN case table. |
 | [`scripts/live_ui.py`](scripts/live_ui.py) | Host Python. Drives the two protected pages in a headless browser. |
 
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+
 ## Install
 
 ```sh
