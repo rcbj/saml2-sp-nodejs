@@ -56,7 +56,7 @@ const { ServiceProvider } = await import('saml2-sp-nodejs');   // or require('sa
 |---|---|---|
 | `entityId` | required | This service provider's entityID. |
 | `acsUrl` | required | The assertion consumer service, where the browser comes back. |
-| `privateKey`, `certificate` | required | The key every request is signed with, and its certificate: RSA (2048 bits or more), EC P-256/P-384/P-521, ML-DSA-44/65/87, SLH-DSA-SHA2-128s or SLH-DSA-SHAKE-128s (see [Signed by the library](#signed-by-the-library)). An RSA key also decrypts unless `decryptionKey` is set. A file path, relative to the configuration file, or the PEM itself. |
+| `privateKey`, `certificate` | required | The key every request is signed with, and its certificate: RSA (2048 bits or more), EC P-256/P-384/P-521, ML-DSA-44/65/87, SLH-DSA-SHA2-128s or SLH-DSA-SHAKE-128s (see [Signed by the library](../../docs/algorithms.md#signed-by-the-library)). An RSA key also decrypts unless `decryptionKey` is set. A file path, relative to the configuration file, or the PEM itself. |
 | `signatureAlgorithm` | from the key | The XML Signature method, a URI or its name (`rsa-sha384`, `ecdsa-sha512`, `ml-dsa-65`). Must fit the key. |
 | `decryptionKey`, `decryptionCertificate` | the RSA `privateKey` | The key encrypted assertions are decrypted with, and its certificate (published as the encryption key): RSA (2048 bits or more), EC P-256/P-384/P-521, or ML-KEM-512/768/1024. Both or neither. iya-sts refuses metadata with an EC encryption key until rcbj/iya-sts#2710. |
 | `allowCbcEncryption` | `false` | Decrypt AES-CBC content (unauthenticated) as well as AES-GCM, and advertise it. |
