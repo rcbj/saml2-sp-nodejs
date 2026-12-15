@@ -33,13 +33,13 @@ The AuthnRequest goes on HTTP-Redirect (`requestBinding` in `demo/saml.json`), s
 
 One browser can hold several signed-in people. The account bar at the top of a signed-in page lists them. **Add another account** signs one more person in, and **Sign out of all accounts** ends them all. Each person has their own pages under `/u/<account>/`, where the id is stable for as long as they stay signed in. So two tabs can show two people side by side, and a person signing out never makes another tab show someone else: their old URL says "The account you opened is no longer signed in here."
 
-- **How the browser holds them.** One cookie, `aset`, names an *account set* kept on the server. Each person in it is a session of their own: their own SAML login, attributes, CAEP and RISC events, and live event channel (`/u/<account>/events`, `/u/<account>/api/signals`).
+- **How the browser holds them.** One cookie, `saml2_sp_nodejs_sid`, names an *account set* kept on the server. Each person in it is a session of their own: their own SAML login, attributes, CAEP and RISC events, and live event channel (`/u/<account>/events`, `/u/<account>/api/signals`).
 - **Adding a person** sends the AuthnRequest with `ForceAuthn="true"`, so iya-sts asks who is signing in instead of signing the current person in again by single sign-on. A person already in the set is signed in again in their own place.
 - **iya-sts must allow it.** With iya-sts's `authn.multipleAccounts` off, signing a second person in to the same browser ends the first person's iya-sts session. iya-sts then sends CAEP `session-revoked` for it, which ends that person's account here too. The setup script turns the setting on (see [Setting up iya-sts](configure.md)).
 - **Events stay with their person.** An event about one person reaches only that person's session and tabs. Ending one person's session at iya-sts signs out only their tabs. A `session-revoked` whose IdP session matches no assertion's `SessionIndex` ends the sessions of the person it names (by subject, else email), and nobody else's.
 - **Two tabs adding people at once** both finish: each sign-in removes only its own request from the pending cookie and joins the browser's account set, which keeps its id, so neither person is lost whichever response the browser applies last. Each AuthnRequest is answered once; a second Response to it is refused.
 - **Two first sign-ins at once.** In a browser with nobody signed in yet, two sign-ins that finish at the same moment keep one person. The other tab says so and asks for that sign-in again, and no session is kept for that person.
-- **No planted account list.** Starting a sign-in gives the browser's account set a new id, so an `aset` value from before it reaches nothing. A sign-in that comes back to a different live account set from the one it started from is refused.
+- **No planted account list.** Starting a sign-in gives the browser's account set a new id, so an `saml2_sp_nodejs_sid` value from before it reaches nothing. A sign-in that comes back to a different live account set from the one it started from is refused.
 - **Many browsers at once.** Every request is served concurrently, and `GET /live-status` says who is signed in to the asking browser only.
 
 Verified on 8081 with two people in one browser and a tab each. A password change for one shows only in that person's tab, and a global logout at iya-sts signs out only that person's tab; the other stays signed in and never reloads.
@@ -92,8 +92,9 @@ To run it without a container: `npm run build && npm start`.
 
 ## How it handles the browser
 
-- **`/events` and `/api/signals`** answer only for the session in the `sid` cookie (see above).
-- **`saml_pending`** holds the outstanding AuthnRequest ids (the last three, so two tabs can sign in at once) and the account set they started from, HMAC-signed, `Path=/` so that `/login` keeps the other tabs' requests, for ten minutes. It is `SameSite=None; Secure`, because the HTTP-POST binding brings the browser back with a **cross-site POST**, on which a `Lax` cookie is not sent. Browsers treat `http://localhost` as secure, so this works locally. A deployment needs HTTPS.
-- **`sid`** is the session, `SameSite=Lax; HttpOnly`, set after the Response is accepted, and ending no later than the identity provider's `SessionNotOnOrAfter`.
+- **`/events` and `/api/signals`** answer only for the sessions of the account set the `saml2_sp_nodejs_sid` cookie names (see above).
+- **`saml2_sp_nodejs_pending`** holds the outstanding AuthnRequest ids (the last three, so two tabs can sign in at once) and the account set they started from, HMAC-signed, `Path=/` so that `/login` keeps the other tabs' requests, for ten minutes. It is `SameSite=None; Secure`, because the HTTP-POST binding brings the browser back with a **cross-site POST**, on which a `Lax` cookie is not sent. Browsers treat `http://localhost` as secure, so this works locally. A deployment needs HTTPS.
+- **`saml2_sp_nodejs_sid`** names the browser's account set, `SameSite=Lax; HttpOnly`, set after the Response is accepted. Each session in it ends no later than the identity provider's `SessionNotOnOrAfter`.
+- **The cookie names carry the repository's name**, so two demos on one host (different ports, one browser) do not overwrite each other's cookies: browsers do not separate cookies by port.
 - The pages send a strict Content-Security-Policy. The POST-binding page is the one with a script, the auto-submit, allowed by a per-request nonce, and its `form-action` names only the identity provider. It also has a real submit button.
 - A refused sign-in shows the `SamlError` code and message. That is for the demo: a production application logs it and tells the person only that sign-in failed.

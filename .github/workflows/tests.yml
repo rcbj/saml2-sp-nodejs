@@ -113,7 +113,7 @@ jobs:
           curl -sf "$BASE/saml/metadata" | grep -q 'AuthnRequestsSigned="true"' || fail "the SP metadata is wrong"
           loc="$(curl -s -D - -o /dev/null "$BASE/login" | grep -i '^location:' | cut -d' ' -f2 | tr -d '\r')"
           echo "$loc" | grep -q '^https://idp.test/saml2/sso?SAMLRequest=.*&SigAlg=.*&Signature=' || fail "/login did not answer a signed Redirect AuthnRequest: $loc"
-          curl -s -D - -o /dev/null "$BASE/login" | grep -qi '^set-cookie: saml_pending=.*SameSite=None' || fail "no pending-request cookie"
+          curl -s -D - -o /dev/null "$BASE/login" | grep -qi '^set-cookie: saml2_sp_nodejs_pending=.*SameSite=None' || fail "no pending-request cookie"
           echo "Smoke test passed."
 
       - name: Container logs

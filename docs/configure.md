@@ -42,6 +42,12 @@ Every step can be run again: an existing application has its metadata consumed a
 
 The script mints a token as iya-sts's seeded client `sts-api-client` (`client_credentials`, HTTP Basic, audience `<idp>/admin-api`, scope `admin:read admin:write`). The secret is `ADMIN_API_CLIENT_SECRET` or `STS_ADMIN_API_CLIENT_SECRET`. On iya-sts's compose stack it is kept in OpenBao; [iya-sts's management API page](https://rcbj.github.io/iya-sts/management-api.html) says how to read it.
 
+### Transaction identifiers
+
+In product mode iya-sts's `transactions.enforce` is `on`: an operation the management API marks (its row in the `GET /admin-api` index has `transaction: {"type":"api"}`, among them `roles/add-member` and `users/set-password`) is refused with 400 `transaction_required` unless the call carries an `Iya-Transaction-ID`. The script reads the index once, and before each marked call creates an identifier with `POST /admin-api/transactions` (`{"operation":<operationId>,"type":"api"}`), using the same token that then makes the call, and sends it in that header. Each identifier is used once. Neither it nor the status handle is printed.
+
+When the index cannot be read, or iya-sts refuses the create (an iya-sts without rcbj/iya-sts#2761 answers 403 `transaction_forbidden`), the call goes without the header, which works under `warn` or `off`. If iya-sts then refuses it with `transaction_required`, the script stops and says what to do: run an iya-sts that includes rcbj/iya-sts#2761, or set the realm's `transactions.enforce` to `warn` (`POST /admin-api/config/set {"key":"transactions.enforce","value":"warn"}`).
+
 ## What iya-sts checks, in product mode
 
 iya-sts in product mode accepts this service provider only because the metadata registered it:
