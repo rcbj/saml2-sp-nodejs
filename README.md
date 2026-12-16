@@ -10,7 +10,7 @@ It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/saml2-ss
 |---|---|
 | [`packages/saml2-sp-nodejs`](packages/saml2-sp-nodejs) | The library, published to npm as [`saml2-sp-nodejs`](https://www.npmjs.com/package/saml2-sp-nodejs). |
 | [`demo`](demo) | A traditional server-rendered web application, run in one container. |
-| [`scripts/configure-iya-sts.ts`](scripts/configure-iya-sts.ts) | The install script. Registers the demo on a running iya-sts from its metadata, writes the iya-sts listener CA trust chain to the file `idpCa` names, and reads iya-sts's metadata back. Run it inside the demo image, not with node on the host. |
+| [`scripts/configure-iya-sts.ts`](scripts/configure-iya-sts.ts) | The install script. Registers the demo on a running iya-sts from its metadata, writes the iya-sts listener CA trust chain to the file `idpCa` names, and reads iya-sts's metadata back. A call product mode marks gets a fresh `Iya-Transaction-ID` ([docs/configure.md](docs/configure.md#transaction-identifiers)). Run it inside the demo image, not with node on the host. |
 | [`scripts/live_iya_sts.py`](scripts/live_iya_sts.py) | Host Python. Signs the demo in to a fresh iya-sts and checks `GET /live-status`. `--pep` also checks both protected pages, in `central` and in `local`, and a policy change that arrives on the event. |
 | [`scripts/live_authzen.py`](scripts/live_authzen.py) | Host Python. Compares `central` and `local` against the AuthZEN case table. |
 | [`scripts/live_ui.py`](scripts/live_ui.py) | Host Python. Drives the two protected pages in a headless browser. |
@@ -112,7 +112,7 @@ Every key, certificate and secret the demo and its install script use, with who 
 | Shared Signals client certificate | EC P-256 key and a certificate from the realm's TLS client Issuing CA, named for the application | iya-sts: `/admin-api/applications/issue-tls-client-certificate` (`keyAlg` `ec-p256`). The key comes back once, encrypted, and the script opens it with `openssl` through the environment | `ssf.clientKey` → `demo/generated/ssf-client.key` (0600, never printed), `ssf.clientCertificate` → `demo/generated/ssf-client.crt` | Mutual TLS for the receiver's calls to `/ssf/*` | iya-sts issued it and lists it on the application. Nothing is added to the process-wide client-certificate truststore | Kept while the application's page lists it valid. Otherwise the next run issues a new one |
 | Fallback for Shared Signals | The SP key pair | — | — | Without `ssf.clientCertificate` and `ssf.clientKey`, the demo presents the SP key pair | The install script removes an anchor and stored copy an earlier run added | — |
 | Test user's password | Password | `$SAML_DEMO_USER_PASSWORD`, or iya-sts generates one when the user is created | Generated: beside the key pair, `demo/generated/<user>.password` (created 0600). Only the path is printed | Signing in to the demo as `saml-demo-user` | iya-sts holds the user | Set `SAML_DEMO_USER_PASSWORD` and run the script again |
-| Demo session key | 32 random bytes, or `$SESSION_SECRET` | The demo, at start | In memory | HMAC-SHA256 on the demo's `aset` cookie | iya-sts never sees it | A restart makes a new one, unless `SESSION_SECRET` is set |
+| Demo session key | 32 random bytes, or `$SESSION_SECRET` | The demo, at start | In memory | HMAC-SHA256 on the demo's `saml2_sp_nodejs_sid` cookie | iya-sts never sees it | A restart makes a new one, unless `SESSION_SECRET` is set |
 
 ### The embedded PEP's credentials
 
