@@ -20,6 +20,7 @@
 // The key Buffers this module owns are filled with zeros by destroy(), as a best effort and no more.
 
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from 'node:crypto';
+import { CacheKeyUnavailableError } from './errors.ts';
 
 const INSPECT = Symbol.for('nodejs.util.inspect.custom');
 const AAD_LABEL = 'iya-token-cache/v1';
@@ -139,6 +140,18 @@ export class StaticCacheKeyProvider implements CacheKeyProvider {
   destroy(): void {
     for (const k of this.#keys.values()) k.fill(0);
     this.#index.fill(0);
+  }
+}
+
+/**
+ * Calls a key provider's method. Whatever it throws or rejects with becomes a
+ * {@link CacheKeyUnavailableError}: the caller propagates it and deletes nothing.
+ */
+export async function askProvider<T>(call: () => T | Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch {
+    throw new CacheKeyUnavailableError();
   }
 }
 

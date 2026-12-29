@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
-import { slotKeyWith, type CacheKeyProvider } from './cache.ts';
+import { askProvider, slotKeyWith, type CacheKeyProvider } from './cache.ts';
 
 /**
  * Remembers which assertions have been accepted, so none is accepted twice (SAML Profiles 4.1.4.5).
@@ -16,10 +16,14 @@ export interface ReplayCache {
 }
 
 /**
- * What the service provider hands its replay cache: never the assertion ID itself, but its slot key,
- * HMAC-SHA-256 under the `cacheKeyProvider`'s index key, or SHA-256 when there is none. Every process
- * sharing a replay cache must therefore share the provider too (or none). The entry holds nothing else
- * but an expiry, so there is nothing to encrypt.
+ * What the service provider hands its replay cache: never the assertion ID itself, but its slot key.
+ * Without a `cacheKeyProvider` that is SHA-256 of the ID. With one there are two slots per assertion,
+ * SHA-256 and HMAC-SHA-256 under the provider's index key, and an assertion is a replay if either was
+ * recorded. The SHA-256 slot is recorded first and needs no key, so a provider that throws or rejects
+ * still leaves the assertion recorded: the check then fails closed with a
+ * {@link CacheKeyUnavailableError}, and the same assertion is refused as a replay once the provider
+ * recovers. Every process sharing a replay cache must share the provider too (or none). An entry holds
+ * nothing but an expiry, so there is nothing to encrypt.
  */
 export class HashedReplayCache implements ReplayCache {
   readonly #inner: ReplayCache;
@@ -31,11 +35,15 @@ export class HashedReplayCache implements ReplayCache {
   }
 
   checkAndRecord(id: string, expiresAt: Date): boolean | Promise<boolean> {
-    if (!this.#keys) return this.#inner.checkAndRecord(slotKeyWith(undefined, id), expiresAt);
-    const ik = this.#keys.indexKey();
-    return ik instanceof Promise
-      ? ik.then((k) => this.#inner.checkAndRecord(slotKeyWith(k, id), expiresAt))
-      : this.#inner.checkAndRecord(slotKeyWith(ik, id), expiresAt);
+    const plain = slotKeyWith(undefined, id);
+    const keys = this.#keys;
+    if (!keys) return this.#inner.checkAndRecord(plain, expiresAt);
+    return (async () => {
+      if (await this.#inner.checkAndRecord(plain, expiresAt)) return true;
+      const ik = await askProvider(() => keys.indexKey());
+      // Recorded under both; a replay recorded only under the keyed slot (an older process) still counts.
+      return await this.#inner.checkAndRecord(slotKeyWith(ik, id), expiresAt);
+    })();
   }
 }
 

@@ -18,6 +18,8 @@
  * - `artifact`: the artifact could not be resolved.
  * - `decryption`: an encrypted assertion or NameID could not be decrypted.
  * - `ssf`: the Shared Signals transmitter could not be found, or its stream created or polled.
+ * - `cache_key_unavailable`: the `cacheKeyProvider` threw or rejected (a key-management outage). Nothing
+ *   was deleted; the same call can succeed once the provider recovers. See {@link CacheKeyUnavailableError}.
  */
 export type SamlErrorCode =
   | 'config'
@@ -30,7 +32,8 @@ export type SamlErrorCode =
   | 'replay'
   | 'artifact'
   | 'decryption'
-  | 'ssf';
+  | 'ssf'
+  | 'cache_key_unavailable';
 
 /** The status an identity provider answered with, when it was not `Success`. */
 export interface SamlStatus {
@@ -54,5 +57,17 @@ export class SamlError extends Error {
     this.name = 'SamlError';
     this.code = code;
     if (options.status) this.status = options.status;
+  }
+}
+
+/**
+ * The `cacheKeyProvider` threw or rejected while a session index or the replay cache asked it for a
+ * key. Nothing was deleted. The message is fixed and carries nothing from the provider; the provider's
+ * own error is not attached, so it cannot reach a log through this one.
+ */
+export class CacheKeyUnavailableError extends SamlError {
+  constructor() {
+    super('cache_key_unavailable', 'the cache key provider is unavailable');
+    this.name = 'CacheKeyUnavailableError';
   }
 }

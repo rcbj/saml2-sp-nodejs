@@ -15,7 +15,7 @@
 import { randomBytes } from 'node:crypto';
 import type { SamlLogin } from '../response.ts';
 import {
-  DEFAULT_ABSOLUTE_LIFETIME_MS, LAST_USED_RESOLUTION_MS, RandomCacheKeyProvider, isEnvelope, lifetimesOf, openWith, pastLifetime, seal, slotKeyWith,
+  DEFAULT_ABSOLUTE_LIFETIME_MS, LAST_USED_RESOLUTION_MS, askProvider, RandomCacheKeyProvider, isEnvelope, lifetimesOf, openWith, pastLifetime, seal, slotKeyWith,
   type CacheKeyProvider, type CacheLifetimes, type Envelope,
 } from '../cache.ts';
 
@@ -447,7 +447,8 @@ export class StoreSessionIndex implements SessionIndex {
   }
 
   async #indexKey(): Promise<Uint8Array | undefined> {
-    return this.#keys ? this.#keys.indexKey() : undefined;
+    const keys = this.#keys;
+    return keys ? askProvider(() => keys.indexKey()) : undefined;
   }
 
   async #slot(localId: string): Promise<string> {
@@ -467,7 +468,9 @@ export class StoreSessionIndex implements SessionIndex {
     let d: EntryData | undefined;
     if (this.#keys) {
       if (isEnvelope(e.value)) {
-        const key = await this.#keys.byId(e.value.kid);
+        const keys = this.#keys;
+        const kid = e.value.kid;
+        const key = await askProvider(() => keys.byId(kid));
         if (!key) return { version: e.version };
         d = parseData(openWith(key, this.#ns, slot, e.value));
       }
@@ -485,7 +488,8 @@ export class StoreSessionIndex implements SessionIndex {
 
   async #value(slot: string, d: EntryData): Promise<StoredEntry['value']> {
     if (!this.#keys) return { v: 0, ...d };
-    return seal(await this.#keys.current(), this.#ns, slot, Buffer.from(JSON.stringify(d), 'utf8'));
+    const keys = this.#keys;
+    return seal(await askProvider(() => keys.current()), this.#ns, slot, Buffer.from(JSON.stringify(d), 'utf8'));
   }
 
   /** Writes `next` if the slot is still at `version`. Without compareAndSet: get-check-set. */

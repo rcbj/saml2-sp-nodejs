@@ -12,7 +12,7 @@ import { after, before, describe, it, mock } from 'node:test';
 import { inspect } from 'node:util';
 import {
   DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, EXTENDED_ENDING_EVENTS, HashedReplayCache, MemoryReplayCache, MemorySessionIndex, MemorySessionStore, RandomCacheKeyProvider,
-  ServiceProvider, SignalsReceiver, StaticCacheKeyProvider, StoreSessionIndex, resolveConfig, type ReplayCache, type SamlLogin,
+  CacheKeyUnavailableError, SamlError, ServiceProvider, SignalsReceiver, StaticCacheKeyProvider, StoreSessionIndex, resolveConfig, type ReplayCache, type SamlLogin,
 } from '../src/index.ts';
 import { aadFor, isEnvelope, openWith, seal, slotKeyWith } from '../src/cache.ts';
 import { queueSet, startTransmitter, type Transmitter } from './stub-transmitter.ts';
@@ -489,10 +489,55 @@ describe('token cache: the replay cache', () => {
       const body = { SAMLResponse: Buffer.from(responseXml({ inResponseTo: request.id, assertion: assertion.xml })).toString('base64') };
       const who = await one.acs({ method: 'POST', url: '/saml/acs', body }, { requestId: request.id });
       await assert.rejects(two.acs({ method: 'POST', url: '/saml/acs', body }, { requestId: request.id }), /accepted before/);
-      assert.equal(seen.length, 2);
+      assert.equal(seen.length, withProvider ? 3 : 2, 'with a provider: the keyless slot and the keyed one, then the replay stops at the keyless one');
       assert.ok(seen.every((id) => !id.includes(who.assertionId)), 'the store never saw the assertion ID');
     });
   }
+
+  it('C1: a failing key provider refuses the assertion (fails closed), and once it recovers the same assertion is still a replay', async () => {
+    const keys = staticKeys();
+    let down = false;
+    const flaky = {
+      current: () => keys.current(),
+      byId: (kid: string) => keys.byId(kid),
+      indexKey: async () => {
+        if (down) throw new Error('KMS outage at https://kms.internal');
+        return keys.indexKey();
+      },
+    };
+    const config = { entityId: SP_ENTITY, acsUrl: ACS, privateKey: SP_KEY, certificate: SP_CERT, idpMetadata: idpMetadata() };
+    const sp = await ServiceProvider.create(config, { cacheKeyProvider: flaky });
+    const request = sp.login();
+    const assertion = signedAssertion({ inResponseTo: request.id, nameId: 'frank', mail: 'frank@example.com', sessionIndex: 'idp-frank' });
+    const body = { SAMLResponse: Buffer.from(responseXml({ inResponseTo: request.id, assertion: assertion.xml })).toString('base64') };
+    down = true;
+    await assert.rejects(sp.acs({ method: 'POST', url: '/saml/acs', body }, { requestId: request.id }), (err: unknown) => {
+      assert.ok(err instanceof CacheKeyUnavailableError, String(err));
+      assert.ok(!String((err as Error).message).includes('kms'));
+      return true;
+    });
+    down = false;
+    await assert.rejects(sp.acs({ method: 'POST', url: '/saml/acs', body }, { requestId: request.id }), (err: unknown) => err instanceof SamlError && err.code === 'replay');
+    // A fresh assertion with the provider up is accepted once, then refused.
+    const request2 = sp.login();
+    const a2 = signedAssertion({ inResponseTo: request2.id, nameId: 'frank', mail: 'frank@example.com', sessionIndex: 'idp-frank-2' });
+    const body2 = { SAMLResponse: Buffer.from(responseXml({ inResponseTo: request2.id, assertion: a2.xml })).toString('base64') };
+    assert.equal((await sp.acs({ method: 'POST', url: '/saml/acs', body: body2 }, { requestId: request2.id })).nameId, 'frank');
+    down = true; // a replay is refused as a replay even while the provider is down: the keyless slot answers first
+    await assert.rejects(sp.acs({ method: 'POST', url: '/saml/acs', body: body2 }, { requestId: request2.id }), (err: unknown) => err instanceof SamlError && err.code === 'replay');
+  });
+
+  it('with a provider, a concurrent replay is still accepted exactly once', async () => {
+    const cache = new HashedReplayCache(new MemoryReplayCache(), staticKeys());
+    const until = new Date(Date.now() + HOUR);
+    for (let round = 0; round < 20; round++) {
+      const gate = barrier();
+      const runs = Array.from({ length: 16 }, async () => { await gate.wait(); return cache.checkAndRecord(`idp a-${round}`, until); });
+      gate.open();
+      const seen = await Promise.all(runs);
+      assert.equal(seen.filter((x) => !x).length, 1, `round ${round}`);
+    }
+  });
 
   it('keeps its bound at the insert', () => {
     const cache = new HashedReplayCache(new MemoryReplayCache(2));
@@ -504,30 +549,51 @@ describe('token cache: the replay cache', () => {
 });
 
 describe('token cache: key errors, unknown kids, versions, shared instances, eviction', () => {
-  it('C1: a key provider that throws deletes nothing; once it works again the entry is found', async () => {
+  it('C1: a key provider that throws or rejects propagates CacheKeyUnavailableError, deletes nothing, and the entry is found once it recovers', async () => {
     const store = new MemorySessionStore();
     const keys = staticKeys();
-    let fail = 0;
+    const failing = new Set<string>();
     const flaky = {
-      current: () => keys.current(),
-      byId: (kid: string) => {
-        if (fail > 0) {
-          fail--;
-          throw new Error('key service unavailable');
-        }
+      current: () => {
+        if (failing.has('current')) throw new Error('KMS https://kms.internal/secret-path timed out');
+        return keys.current();
+      },
+      byId: async (kid: string) => {
+        if (failing.has('byId')) throw new Error('KMS https://kms.internal/secret-path timed out');
         return keys.byId(kid);
       },
-      indexKey: () => keys.indexKey(),
+      indexKey: () => (failing.has('indexKey') ? Promise.reject(new Error('KMS https://kms.internal/secret-path timed out')) : keys.indexKey()),
     };
     const index = new StoreSessionIndex({ store, cacheKeyProvider: flaky });
-    await index.add({ localId: 'L-c1', person: 'urn:uuid:c1' });
-    fail = 1;
-    await assert.rejects(index.containsAsync('L-c1'), /unavailable/);
-    assert.equal(store.size, 1, 'kept');
-    assert.equal(await index.containsAsync('L-c1'), true);
-    fail = 1;
-    await assert.rejects(index.byPerson('urn:uuid:c1'), /unavailable/);
-    assert.deepEqual(await index.byPerson('urn:uuid:c1'), ['L-c1'], 'membership kept too');
+    await index.add({ localId: 'L-c1', person: 'urn:uuid:c1', idpSession: 'S-c1' });
+    const typed = (err: unknown) => {
+      assert.ok(err instanceof CacheKeyUnavailableError, String(err));
+      assert.ok(err instanceof SamlError);
+      assert.equal(err.code, 'cache_key_unavailable');
+      assert.ok(!everything(err).includes('kms.internal') && !String(err.message).includes('KMS'), 'no provider detail');
+      assert.equal((err as Error).cause, undefined);
+      return true;
+    };
+    for (const method of ['byId', 'indexKey']) {
+      failing.add(method);
+      await assert.rejects(index.containsAsync('L-c1'), typed);
+      await assert.rejects(index.byPerson('urn:uuid:c1'), typed);
+      await assert.rejects(index.byIdpSession('S-c1'), typed);
+      await assert.rejects(index.takeAsync('L-c1'), typed);
+      await assert.rejects(index.remove('L-c1'), typed);
+      failing.delete(method);
+      assert.equal(store.size, 1, `${method}: the entry is kept`);
+      assert.deepEqual(await index.byPerson('urn:uuid:c1'), ['L-c1'], `${method}: found once it recovers, membership kept`);
+      assert.equal(await index.containsAsync('L-c1'), true);
+    }
+    // A write: nothing is recorded and nothing existing is touched.
+    failing.add('current');
+    await assert.rejects(index.add({ localId: 'L-c1', person: 'urn:uuid:other' }), typed);
+    await assert.rejects(index.add({ localId: 'L-new', person: 'urn:uuid:new' }), typed);
+    failing.delete('current');
+    assert.equal(store.size, 1);
+    assert.deepEqual(await index.byPerson('urn:uuid:c1'), ['L-c1']);
+    assert.deepEqual(await index.byPerson('urn:uuid:new'), []);
   });
 
   it('C1: only a tag failure or a malformed envelope deletes', async () => {

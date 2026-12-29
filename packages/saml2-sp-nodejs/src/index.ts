@@ -25,7 +25,7 @@ export { HashedReplayCache, MemoryReplayCache } from './replay.ts';
 export { RandomCacheKeyProvider, StaticCacheKeyProvider, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_ABSOLUTE_LIFETIME_MS } from './cache.ts';
 export type { CacheKey, CacheKeyProvider, CacheLifetimes, Envelope } from './cache.ts';
 export type { ReplayCache } from './replay.ts';
-export { SamlError } from './errors.ts';
+export { CacheKeyUnavailableError, SamlError } from './errors.ts';
 export type { SamlErrorCode, SamlStatus } from './errors.ts';
 export { postFormHtml } from './bindings.ts';
 export { KEY_TYPES, createSelfSignedKeyPair } from './x509.ts';
