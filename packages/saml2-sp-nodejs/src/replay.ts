@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
+import { slotKeyWith, type CacheKeyProvider } from './cache.ts';
+
 /**
  * Remembers which assertions have been accepted, so none is accepted twice (SAML Profiles 4.1.4.5).
  * Give the service provider one shared by every process when the application runs more than one.
@@ -11,6 +13,30 @@ export interface ReplayCache {
    * atomic: two concurrent calls with one id must not both answer false.
    */
   checkAndRecord(id: string, expiresAt: Date): boolean | Promise<boolean>;
+}
+
+/**
+ * What the service provider hands its replay cache: never the assertion ID itself, but its slot key,
+ * HMAC-SHA-256 under the `cacheKeyProvider`'s index key, or SHA-256 when there is none. Every process
+ * sharing a replay cache must therefore share the provider too (or none). The entry holds nothing else
+ * but an expiry, so there is nothing to encrypt.
+ */
+export class HashedReplayCache implements ReplayCache {
+  readonly #inner: ReplayCache;
+  readonly #keys: CacheKeyProvider | undefined;
+
+  constructor(inner: ReplayCache, cacheKeyProvider?: CacheKeyProvider) {
+    this.#inner = inner;
+    this.#keys = cacheKeyProvider;
+  }
+
+  checkAndRecord(id: string, expiresAt: Date): boolean | Promise<boolean> {
+    if (!this.#keys) return this.#inner.checkAndRecord(slotKeyWith(undefined, id), expiresAt);
+    const ik = this.#keys.indexKey();
+    return ik instanceof Promise
+      ? ik.then((k) => this.#inner.checkAndRecord(slotKeyWith(k, id), expiresAt))
+      : this.#inner.checkAndRecord(slotKeyWith(ik, id), expiresAt);
+  }
 }
 
 /**

@@ -26,7 +26,9 @@ import { POLICIES_CHANGED_EVENT, sameThumbprint, wantsEvents, type PepHandle } f
 import type { SamlLogin } from '../response.ts';
 import { DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, subjectOf, type SubjectRef } from './events.ts';
 import { verifyCompactJws, type Jwk } from './jws.ts';
-import { MemorySessionIndex, trackedFrom, type SessionIndex, type TrackedSession } from './session-index.ts';
+import { MemorySessionIndex, StoreSessionIndex, trackedFrom, type SessionIndex, type TrackedSession } from './session-index.ts';
+
+let warnedForeignIndex = false;
 
 /**
  * `s` without its trailing slashes. A loop, not `replace(/\/+$/, '')`: that regex is retried at every
@@ -71,8 +73,15 @@ export interface SignalsReceiverOptions {
   endOn?: readonly string[];
   /** Called with the local sessions an event ends. End them in the application's session store. */
   onEndSessions: (localIds: string[], event: SignalEvent) => void | Promise<void>;
-  /** The session index; default one process's memory. */
+  /**
+   * The session index; default one process's memory ({@link MemorySessionIndex}, its entries encrypted
+   * under a random key of its own). For several processes, a {@link StoreSessionIndex} over a shared store.
+   */
   sessionIndex?: SessionIndex;
+  /** For the default index: milliseconds a tracked session may go unused. Default 24 hours; `0` = off. */
+  idleTimeout?: number;
+  /** For the default index: milliseconds a tracked session may live. Default 30 days; `0` = off. */
+  absoluteLifetime?: number;
   /** The SAML attribute holding the person's subject. Default iya-sts's (and AD FS's) `nameidentifier` claim. */
   subjectAttribute?: string;
   /** A description of the stream, shown at the transmitter. */
@@ -151,7 +160,10 @@ export class SignalsReceiver {
     this.#o = {
       eventsRequested: DEFAULT_EVENTS_REQUESTED,
       endOn: DEFAULT_ENDING_EVENTS,
-      sessionIndex: options.sessionIndex ?? new MemorySessionIndex(),
+      sessionIndex: options.sessionIndex ?? new MemorySessionIndex(undefined, {
+        ...(options.idleTimeout !== undefined ? { idleTimeout: options.idleTimeout } : {}),
+        ...(options.absoluteLifetime !== undefined ? { absoluteLifetime: options.absoluteLifetime } : {}),
+      }),
       pollIntervalMs: 5000,
       maxEvents: 50,
       log: console,
@@ -159,6 +171,10 @@ export class SignalsReceiver {
       transmitter: trimTrailingSlashes(options.transmitter),
     } as never;
     this.#index = this.#o.sessionIndex;
+    if (!(this.#index instanceof MemorySessionIndex) && !(this.#index instanceof StoreSessionIndex) && !warnedForeignIndex) {
+      warnedForeignIndex = true;
+      this.#o.log.warn('ssf: the sessionIndex is the application\'s own, so it keeps its entries as it always has; a StoreSessionIndex with a cacheKeyProvider keeps them encrypted under hashed keys');
+    }
     this.#eventsRequested = [...this.#o.eventsRequested];
     this.#addSubjects = options.addSubjects !== false;
     this.#pep = options.pep;
@@ -566,7 +582,7 @@ export class SignalsReceiver {
   }
 
   async #forget(localId: string): Promise<void> {
-    const record = typeof this.#index.take === 'function' ? this.#index.take(localId) : undefined;
+    const record = typeof this.#index.take === 'function' ? await this.#index.take(localId) : undefined;
     if (!record) {
       if (typeof this.#index.take !== 'function') await this.#index.remove(localId);
       return;

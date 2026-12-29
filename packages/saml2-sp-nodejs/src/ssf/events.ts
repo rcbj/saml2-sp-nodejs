@@ -53,16 +53,19 @@ export const RISC_EVENTS: readonly string[] = Object.values(EVENT).filter((u) =>
 export const DEFAULT_EVENTS_REQUESTED: readonly string[] = [
   EVENT.sessionRevoked, EVENT.credentialChange, EVENT.assuranceLevelChange, EVENT.tokenClaimsChange,
   EVENT.accountDisabled, EVENT.accountEnabled, EVENT.accountPurged, EVENT.credentialCompromise,
-  EVENT.sessionsRevoked, EVENT.accountCredentialChangeRequired,
+  EVENT.sessionsRevoked, EVENT.accountCredentialChangeRequired, EVENT.identifierChanged,
 ];
 
 /**
- * The events that end the matching local sessions by default: the session itself was revoked, or the
- * account behind it was disabled, deleted, compromised or had every session revoked. The others are
- * handed to the application's handlers and end nothing unless it says so.
+ * The events that end the matching local sessions by default: the session itself was revoked; the
+ * account behind it was disabled, deleted, compromised or had every session revoked; its credential
+ * changed; the claims its sign-in carried changed (the person signs in again to get the new ones); or
+ * the identifier it was tracked by changed. The others are handed to the application's handlers and
+ * end nothing unless it says so.
  */
 export const DEFAULT_ENDING_EVENTS: readonly string[] = [
   EVENT.sessionRevoked, EVENT.accountDisabled, EVENT.accountPurged, EVENT.credentialCompromise, EVENT.sessionsRevoked,
+  EVENT.credentialChange, EVENT.tokenClaimsChange, EVENT.identifierChanged,
 ];
 
 /** Who and what an event's subject names, in the terms the session index is searched by. */

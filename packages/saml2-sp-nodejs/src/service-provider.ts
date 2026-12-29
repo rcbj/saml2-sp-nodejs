@@ -20,7 +20,8 @@ import { readConfigFile, resolveConfig, type RequestBinding, type ResolvedConfig
 import { SamlError } from './errors.ts';
 import { send, type BackChannelOptions } from './http.ts';
 import { readIdpMetadata, writeSpMetadata, type IdpMetadata } from './metadata.ts';
-import { MemoryReplayCache, type ReplayCache } from './replay.ts';
+import { HashedReplayCache, MemoryReplayCache, type ReplayCache } from './replay.ts';
+import type { CacheKeyProvider } from './cache.ts';
 import { buildPep, deny, engineAccess, engineSubject, loadDecision, subjectOf, unavailable, type AccessRequest, type Decision, type PepEngine, type PepHandle } from './pep/saml-pep.ts';
 import { validateResponse, type SamlLogin } from './response.ts';
 import { signEnveloped } from './signature.ts';
@@ -30,6 +31,12 @@ import { BINDING, NS, escapeXml, newId, parseXml } from './xml.ts';
 export interface ServiceProviderOptions {
   /** Where accepted assertion IDs are remembered. Default: this process's memory. */
   replayCache?: ReplayCache;
+  /**
+   * The index key the replay cache's slot keys are made with (HMAC-SHA-256 of each assertion ID). Opt-in,
+   * for a shared replay cache: give every process the same one. Default: SHA-256 of the ID, which needs
+   * nothing shared.
+   */
+  cacheKeyProvider?: CacheKeyProvider;
 }
 
 /** Per sign-in choices; each defaults to the configuration. */
@@ -91,7 +98,7 @@ export class ServiceProvider {
   constructor(config: ResolvedConfig, idp: IdpMetadata | undefined, options: ServiceProviderOptions = {}) {
     this.config = config;
     this.#idp = idp;
-    this.#replayCache = options.replayCache ?? new MemoryReplayCache();
+    this.#replayCache = new HashedReplayCache(options.replayCache ?? new MemoryReplayCache(), options.cacheKeyProvider);
   }
 
   /** Builds a service provider from a configuration object and loads the identity provider's metadata. */
@@ -151,8 +158,8 @@ export class ServiceProvider {
    * {@link decide} for the local session `localId` in `sessions` (the receiver's index). A session
    * that ended, or was never tracked, is denied without asking the engine.
    */
-  async decideSession(sessions: { contains(localId: string): boolean } | undefined, localId: string | undefined, login: SamlLogin, access: AccessRequest): Promise<Decision> {
-    if (!sessions || localId == null || !sessions.contains(localId)) {
+  async decideSession(sessions: { contains(localId: string): boolean | Promise<boolean> } | undefined, localId: string | undefined, login: SamlLogin, access: AccessRequest): Promise<Decision> {
+    if (!sessions || localId == null || !(await sessions.contains(localId))) {
       await loadDecision();
       return deny('no signed-in session');
     }

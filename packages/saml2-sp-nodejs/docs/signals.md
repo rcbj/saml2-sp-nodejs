@@ -60,9 +60,9 @@ import { CAEP_EVENTS, EVENT, RISC_EVENTS, SignalsReceiver } from 'saml2-sp-nodej
 
 new SignalsReceiver({
   transmitter, tls, onEndSessions,
-  // Ask for every CAEP and RISC type (the default asks for the ten in DEFAULT_EVENTS_REQUESTED).
+  // Ask for every CAEP and RISC type (the default asks for the eleven in DEFAULT_EVENTS_REQUESTED).
   eventsRequested: [...CAEP_EVENTS, ...RISC_EVENTS],
-  // End sessions on these (the default is DEFAULT_ENDING_EVENTS, five types).
+  // End sessions on these (the default is DEFAULT_ENDING_EVENTS, eight types).
   endOn: [EVENT.sessionRevoked, EVENT.accountDisabled, EVENT.accountPurged,
           EVENT.credentialCompromise, EVENT.sessionsRevoked, EVENT.riskLevelChange],
 });
@@ -113,10 +113,13 @@ signals.on(EVENT.sessionRevoked, (event) => {
 | Constant | `EVENT.credentialChange` |
 | Subject | complex: `user` |
 | Members | `credential_type` (required), e.g. `password`, `pin`, `x509`, `fido2-platform`, `fido2-roaming`, `fido-u2f`, `verifiable-credential`, `phone-voice`, `phone-sms`, `app`, or a URI of the transmitter's own (iya-sts: `urn:iya:sts:credential-type:kerberos-key`); `change_type` (required): `create`, `revoke`, `update` or `delete`; `friendly_name`; `x509_issuer`, `x509_serial`; `fido2_aaguid`; the four common ones |
-| Default | requested; ends nothing |
+| Default | requested; **ends every local session of the person** (they sign in again with the new credential) |
 
 ```ts
+// The sessions are already ended (credential-change is in DEFAULT_ENDING_EVENTS). To decide per
+// event instead, leave it out of endOn and act in a handler:
 signals.on(EVENT.credentialChange, async (event) => {
+  if (event.ended) return;
   const { credential_type, change_type } = event.payload as { credential_type: string; change_type: string };
   // A password changed elsewhere: ask the person to sign in again here too, but not mid-request.
   if (credential_type === 'password' && change_type !== 'create') {
@@ -132,7 +135,7 @@ signals.on(EVENT.credentialChange, async (event) => {
 | Constant | `EVENT.tokenClaimsChange` |
 | Subject | complex: `user` |
 | Members | `claims` (required): an object of the changed claims and their new values; the four common ones |
-| Default | requested; ends nothing |
+| Default | requested; **ends every local session of the person** (the next sign-in carries the new claims) |
 
 A SAML session holds the attributes from sign-in. This tells you they are out of date, for example a group membership or a role.
 
@@ -311,7 +314,7 @@ signals.on(EVENT.accountCredentialChangeRequired, async (event) => {
 | Constant | `EVENT.identifierChanged` |
 | Subject | the OLD identifier: `email` or `phone_number` |
 | Members | `new-value` (optional; **note the hyphen**, the only one in SSF), absent when the identifier was removed |
-| Default | not requested |
+| Default | requested; **ends every local session tracked under the old identifier** |
 
 ```ts
 signals.on(EVENT.identifierChanged, async (event) => {

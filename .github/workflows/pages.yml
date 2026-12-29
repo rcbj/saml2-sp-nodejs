@@ -9,6 +9,7 @@
 #
 #   packages/saml2-sp-nodejs/docs/guide.md    ->  guide.html
 #   packages/saml2-sp-nodejs/docs/signals.md  ->  signals.html
+#   packages/saml2-sp-nodejs/docs/token-cache.md  ->  token-cache.html
 #   packages/saml2-sp-nodejs/README.md      ->  reference.html
 #
 # Their links that leave the package are rewritten in a staging copy: to the page beside them, or to the
@@ -72,10 +73,16 @@ jobs:
                 -e "s#](\.\./\.\./\.\./#](${BLOB}/#g" packages/saml2-sp-nodejs/docs/signals.md
           } > _site_src/signals.md
           {
+            printf -- '---\ntitle: Session index and replay cache\n---\n\n'
+            sed -e 's#](\.\./README\.md#](reference.md#g' \
+                -e "s#](\.\./\.\./\.\./#](${BLOB}/#g" packages/saml2-sp-nodejs/docs/token-cache.md
+          } > _site_src/token-cache.md
+          {
             printf -- '---\ntitle: Configuration and API reference\n---\n\n'
             sed -e 's#](docs/guide\.md#](guide.md#g' \
                 -e 's#](\.\./\.\./docs/algorithms\.md#](algorithms.md#g' \
                 -e 's#](docs/signals\.md#](signals.md#g' \
+                -e 's#](docs/token-cache\.md#](token-cache.md#g' \
                 -e "s#](LICENSE)#](${BLOB}/packages/saml2-sp-nodejs/LICENSE)#g" \
                 packages/saml2-sp-nodejs/README.md
           } > _site_src/reference.md
@@ -92,7 +99,7 @@ jobs:
 
       - name: Check the site
         run: |
-          for page in index.html algorithms.html guide.html signals.html reference.html configure.html demo.html development.html; do
+          for page in index.html algorithms.html guide.html signals.html token-cache.html reference.html configure.html demo.html development.html; do
             [ -f "_site/$page" ] || { echo "_site/$page is missing." >&2; ls -la _site || true; exit 1; }
           done
 

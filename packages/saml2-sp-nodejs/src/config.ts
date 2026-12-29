@@ -266,6 +266,11 @@ export function resolveConfig(config: SamlConfig, baseDir = process.cwd()): Reso
   }
   const pep = pepSection(config, baseDir, out.idpCa);
   if (pep) out.pep = pep;
+  // The two PEM private keys are kept off the enumerable properties, so util.inspect, JSON.stringify
+  // and a spread of the configuration never carry them.
+  for (const name of ['privateKeyPem', 'ssfClientKey'] as const) {
+    if (name in out) Object.defineProperty(out, name, { value: out[name], enumerable: false, writable: false, configurable: false });
+  }
   return out;
 }
 
