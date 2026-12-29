@@ -9,10 +9,10 @@ A **SAML 2.0 service provider** for **server-side** Node.js applications: the tr
 - **Signed AuthnRequests**, always: on HTTP-Redirect (a query-string signature) or HTTP-POST (an enveloped signature).
 - **Responses on all three bindings**: HTTP-POST, HTTP-Artifact (the artifact resolved with a signed `ArtifactResolve` over SOAP, so the Response never passes through the browser), and HTTP-Redirect.
 - **Strict validation**: signatures only against the identity provider's own metadata certificates (every method under [Signature algorithms](algorithms.md#signature-algorithms)), read from what was signed (no signature wrapping), audience, recipient, time window, `InResponseTo`, and each assertion accepted once.
-- **Encryption**: `EncryptedAssertion`, `EncryptedID` and `EncryptedAttribute` decrypted with `node:crypto`, and an option that refuses a plaintext assertion; the exact algorithms are under [Encryption algorithms](algorithms.md#encryption-algorithms).
+- **Encryption**: `EncryptedAssertion`, `EncryptedID` and `EncryptedAttribute` decrypted with `xml-encryption` or, for the algorithms it does not support, `node:crypto`, and an option that refuses a plaintext assertion; the exact algorithms are under [Encryption algorithms](algorithms.md#encryption-algorithms).
 - **Metadata both ways**: this service provider's written from its configuration, the identity provider's read from a file or a URL.
 
-It is TypeScript and works from JavaScript, needs no web framework, and depends on [`xml-crypto`](https://github.com/node-saml/xml-crypto), [`@xmldom/xmldom`](https://github.com/xmldom/xmldom), and, optionally, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) (an optional peer dependency pinned to a commit) when a `pep` section is present. It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/saml2-sso.html)'s SAML 2.0 identity provider.
+It is TypeScript and works from JavaScript, needs no web framework, and depends on [`xml-crypto`](https://github.com/node-saml/xml-crypto), [`xml-encryption`](https://github.com/auth0/node-xml-encryption), [`jose`](https://github.com/panva/jose), [`@xmldom/xmldom`](https://github.com/xmldom/xmldom), and, optionally, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) (an optional peer dependency pinned to a commit) when a `pep` section is present. It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/saml2-sso.html)'s SAML 2.0 identity provider.
 
 ## Install
 

@@ -85,13 +85,13 @@ describe('the Shared Signals receiver', () => {
   before(async () => { stub = await startTransmitter(); });
   after(async () => { await stub.close(); });
 
-  it('verifies a SET against the JWKS, and refuses another key, a missing kid and none', () => {
+  it('verifies a SET against the JWKS, and refuses another key, a missing kid and none', async () => {
     const token = jws({ a: 1 });
-    assert.deepEqual(verifyCompactJws(token, [jwk]).payload, { a: 1 });
-    assert.throws(() => verifyCompactJws(jws({ a: 1 }, other.privateKey), [jwk]), /does not verify/);
-    assert.throws(() => verifyCompactJws(jws({ a: 1 }, privateKey, { alg: 'RS256', kid: 'nope' }), [jwk]), /no RSA signing key with kid nope/);
-    assert.throws(() => verifyCompactJws(jws({ a: 1 }, privateKey, { alg: 'none' }), [jwk]), /does not verify/);
-    assert.throws(() => verifyCompactJws(jws({ a: 1 }, privateKey, { alg: 'HS256', kid: 'k1' }), [jwk]), /does not verify/);
+    assert.deepEqual((await verifyCompactJws(token, [jwk])).payload, { a: 1 });
+    await assert.rejects(verifyCompactJws(jws({ a: 1 }, other.privateKey), [jwk]), /does not verify/);
+    await assert.rejects(verifyCompactJws(jws({ a: 1 }, privateKey, { alg: 'RS256', kid: 'nope' }), [jwk]), /no RSA signing key with kid nope/);
+    await assert.rejects(verifyCompactJws(jws({ a: 1 }, privateKey, { alg: 'none' }), [jwk]), /does not verify/);
+    await assert.rejects(verifyCompactJws(jws({ a: 1 }, privateKey, { alg: 'HS256', kid: 'k1' }), [jwk]), /does not verify/);
   });
 
   it('reads complex, iss_sub and email subjects', () => {

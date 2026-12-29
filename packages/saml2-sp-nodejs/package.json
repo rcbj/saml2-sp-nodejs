@@ -52,7 +52,9 @@
   },
   "dependencies": {
     "@xmldom/xmldom": "^0.9.12",
-    "xml-crypto": "^6.4.0"
+    "jose": "^6.3.1",
+    "xml-crypto": "^6.4.0",
+    "xml-encryption": "^6.0.2"
   },
   "peerDependencies": {
     "iya-pep": "github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2"

@@ -1,0 +1,241 @@
+// SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+// SPDX-License-Identifier: MIT
+//
+// The algorithm table (src/crypto/algorithms.ts) and the two providers behind it.
+//
+//   the checklist      every row still on this library's own code (`iya`), with the library release
+//                      expected to add it; moving a row to `standard` means editing this list too
+//   every algorithm    each algorithm the library accepts has exactly one row, and nothing else has one
+//   the pins           the standard libraries are the released versions the table was proven with
+//   concurrency        verifications and decryptions on both providers at once, started behind one
+//                      barrier, each answering exactly what it answers alone
+
+import assert from 'node:assert/strict';
+import { createPrivateKey } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { describe, it } from 'node:test';
+import { DOMParser } from '@xmldom/xmldom';
+import { ALGORITHMS, providerOf, type Family } from '../src/crypto/algorithms.ts';
+import { contentCiphers, decryptElement, ECDH_ES, keyMethodsFor } from '../src/encryption.ts';
+import { DECRYPTION_FAILED, SamlError } from '../src/index.ts';
+import { readIdpMetadata } from '../src/metadata.ts';
+import { verifySigned } from '../src/signature.ts';
+import { SUPPORTED_JWS_ALGS, verifyCompactJws, type Jwk } from '../src/ssf/jws.ts';
+import { DIGEST_METHODS, SIGNATURE_METHODS } from '../src/xml-algorithms.ts';
+import { parseXml, pemBody } from '../src/xml.ts';
+
+const MORE = 'http://www.w3.org/2001/04/xmldsig-more#';
+const PQ = 'http://www.w3.org/2026/08/xmldsig-more#';
+const XENC = 'http://www.w3.org/2001/04/xmlenc#';
+const XENC11 = 'http://www.w3.org/2009/xmlenc11#';
+
+/**
+ * THE CHECKLIST: every row that still runs this library's own code, and the library it moves to. When a
+ * release adds one, flip its row in src/crypto/algorithms.ts, delete its line here, and the interop
+ * vectors decide whether it stays flipped.
+ */
+const IYA_ROWS: readonly (readonly [Family, string, string])[] = [
+  ['jws', 'ES256K', 'jose'],
+  ['jws', 'EdDSA/Ed448', 'jose'],
+  ['jws', 'SLH-DSA-SHA2-128s', 'jose'],
+  ['jws', 'SLH-DSA-SHAKE-128s', 'jose'],
+  ['jws', 'ML-DSA-44-ES256', 'jose'],
+  ['jws', 'ML-DSA-65-ES256', 'jose'],
+  ['jws', 'ML-DSA-65-ES384', 'jose'],
+  ['jws', 'ML-DSA-87-ES384', 'jose'],
+  ['jws', 'ML-DSA-44-Ed25519', 'jose'],
+  ['jws', 'ML-DSA-65-Ed25519', 'jose'],
+  ['jws', 'ML-DSA-87-Ed448', 'jose'],
+  ['xmldsig', `${MORE}rsa-sha384`, 'xml-crypto'],
+  ['xmldsig', `${MORE}ecdsa-sha256`, 'xml-crypto'],
+  ['xmldsig', `${MORE}ecdsa-sha384`, 'xml-crypto'],
+  ['xmldsig', `${MORE}ecdsa-sha512`, 'xml-crypto'],
+  ['xmldsig', `${PQ}ml-dsa-44`, 'xml-crypto'],
+  ['xmldsig', `${PQ}ml-dsa-65`, 'xml-crypto'],
+  ['xmldsig', `${PQ}ml-dsa-87`, 'xml-crypto'],
+  ['xmldsig', `${PQ}slh-dsa-sha2-128s`, 'xml-crypto'],
+  ['xmldsig', `${PQ}slh-dsa-shake-128s`, 'xml-crypto'],
+  ['xmldsig-digest', `${MORE}sha384`, 'xml-crypto'],
+  ['xmlenc-key', `${XENC}kw-aes128`, 'xml-encryption'],
+  ['xmlenc-key', `${XENC}kw-aes192`, 'xml-encryption'],
+  ['xmlenc-key', `${XENC}kw-aes256`, 'xml-encryption'],
+  ['xmlenc-key', `${PQ}ml-kem-512`, 'xml-encryption'],
+  ['xmlenc-key', `${PQ}ml-kem-768`, 'xml-encryption'],
+  ['xmlenc-key', `${PQ}ml-kem-1024`, 'xml-encryption'],
+  ['xmlenc-oaep-digest', `${MORE}sha384`, 'xml-encryption'],
+  ['xmlenc-content', `${XENC11}aes192-gcm`, 'xml-encryption'],
+  ['xmlenc-content', `${XENC}aes192-cbc`, 'xml-encryption'],
+];
+
+/** The released versions the standard rows were proven with (the brief's floor, with their advisories fixed). */
+const PINS: Record<string, string> = { jose: '6.3.1', 'xml-crypto': '6.4.0', 'xml-encryption': '6.0.2' };
+
+const atLeast = (have: string, want: string): boolean => {
+  const a = have.split('.').map(Number);
+  const b = want.split('.').map(Number);
+  for (let i = 0; i < 3; i++) if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0);
+  return true;
+};
+
+describe('the algorithm table', () => {
+  it('lists every iya row, each with the library release expected to add it', () => {
+    const iya = ALGORITHMS.filter((r) => r.provider === 'iya');
+    assert.deepEqual(iya.map((r) => [r.family, r.id, r.library]), IYA_ROWS.map((r) => [...r]));
+    for (const r of iya) assert.ok(r.awaiting && r.awaiting.includes(r.library), `${r.family} ${r.id}: ${r.awaiting}`);
+    for (const r of ALGORITHMS.filter((x) => x.provider === 'standard')) assert.equal(r.awaiting, undefined, r.id);
+  });
+
+  it('has exactly one row for each algorithm the library accepts, and none for anything else', () => {
+    const ids = (family: Family) => ALGORITHMS.filter((r) => r.family === family).map((r) => r.id).sort();
+    const keys = ALGORITHMS.map((r) => `${r.family} ${r.id}`);
+    assert.equal(new Set(keys).size, keys.length, 'no algorithm has two rows');
+    assert.deepEqual(ids('jws'), SUPPORTED_JWS_ALGS.flatMap((alg) => alg === 'EdDSA' ? ['EdDSA/Ed25519', 'EdDSA/Ed448'] : [alg]).sort());
+    assert.deepEqual(ids('xmldsig'), [...SIGNATURE_METHODS].sort());
+    assert.deepEqual(ids('xmldsig-digest'), Object.keys(DIGEST_METHODS).sort());
+    assert.deepEqual(ids('xmlenc-content'), contentCiphers(true).sort());
+    const rsa = keyMethodsFor(createPrivateKey(readFileSync(new URL('./fixtures/sp.key', import.meta.url))));
+    const ec = keyMethodsFor(createPrivateKey(JSON.parse(readFileSync(new URL('./fixtures/outbound-xmlenc/enc-ec-p256__aes256-gcm.json', import.meta.url), 'utf8')).recipient_private_key_pem));
+    const mlKem = ['ml-kem-512', 'ml-kem-768', 'ml-kem-1024'].map((t) => `${PQ}${t}`);
+    // ECDH-ES is the AgreementMethod; the EncryptedKey's own method is the AES key wrap under it.
+    assert.deepEqual(ids('xmlenc-key'), [...rsa, ...ec.filter((u) => u !== ECDH_ES), ...mlKem].sort());
+    assert.deepEqual(ids('xmlenc-oaep-digest'), ['http://www.w3.org/2000/09/xmldsig#sha1', `${XENC}sha256`, `${MORE}sha384`, `${XENC}sha512`].sort());
+    assert.throws(() => providerOf('jws', 'HS256'), /no provider/);
+    assert.throws(() => providerOf('xmldsig', 'http://www.w3.org/2000/09/xmldsig#rsa-sha1'), /no provider/);
+    assert.throws(() => providerOf('xmlenc-key', `${XENC}rsa-1_5`), /no provider/);
+  });
+
+  it('is frozen: no request can change a route', () => {
+    assert.ok(Object.isFrozen(ALGORITHMS));
+    for (const r of ALGORITHMS) assert.ok(Object.isFrozen(r));
+  });
+
+  it('runs on the released library versions it was proven with', () => {
+    const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { dependencies: Record<string, string> };
+    const require = createRequire(import.meta.url);
+    for (const [name, version] of Object.entries(PINS)) {
+      assert.equal(manifest.dependencies[name], `^${version}`, name);
+      const installed = JSON.parse(readFileSync(require.resolve(`${name}/package.json`), 'utf8')) as { version: string };
+      assert.ok(atLeast(installed.version, version) && installed.version.split('.')[0] === version.split('.')[0], `${name} ${installed.version}`);
+    }
+  });
+});
+
+// The vectors made by iya-sts (test/fixtures), one per route.
+const dir = new URL('./fixtures/', import.meta.url);
+const read = (file: string) => JSON.parse(readFileSync(new URL(file, dir), 'utf8'));
+interface JwsVector { token: string; jwks: { keys: Jwk[] }; payload: Record<string, unknown> }
+interface XmlVector { certificate_pem: string; assertion_xml?: string; response_xml?: string }
+interface EncVector { recipient_private_key_pem: string; encrypted_xml: string; plaintext_xml: string }
+
+function metadataWith(certificatePem: string): string {
+  return `<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" entityID="https://sts.example.test/realms/interop">
+  <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+    <md:KeyDescriptor use="signing"><ds:KeyInfo><ds:X509Data><ds:X509Certificate>${pemBody(certificatePem)}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></md:KeyDescriptor>
+    <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://sts.example.test/sso"/>
+  </md:IDPSSODescriptor>
+</md:EntityDescriptor>`;
+}
+
+type Check = { name: string; route: 'standard' | 'iya'; run: () => Promise<string> };
+
+function jwsCheck(file: string, route: Check['route']): Check[] {
+  const v = read(`sig-interop/jws/${file}.json`) as JwsVector;
+  const wrong = read(`sig-interop/jws/${file}--wrong-key.json`) as JwsVector;
+  return [
+    { name: `JWS ${file}`, route, run: async () => JSON.stringify((await verifyCompactJws(v.token, v.jwks.keys)).payload) },
+    {
+      name: `JWS ${file} under another key`, route, run: async () => {
+        await assert.rejects(verifyCompactJws(wrong.token, wrong.jwks.keys), /does not verify/);
+        return 'refused';
+      },
+    },
+  ];
+}
+
+function xmlCheck(file: string, route: Check['route']): Check[] {
+  const check = (v: XmlVector) => {
+    const xml = v.assertion_xml ?? v.response_xml!;
+    return verifySigned(xml, parseXml(xml).documentElement, readIdpMetadata(metadataWith(v.certificate_pem)).signingCertificates, 'the Assertion');
+  };
+  const v = read(`sig-interop/xml/${file}.json`) as XmlVector;
+  const tampered = read(`sig-interop/xml/${file}--tampered.json`) as XmlVector;
+  return [
+    { name: `XML ${file}`, route, run: async () => check(v)! },
+    {
+      name: `XML ${file} tampered`, route, run: async () => {
+        assert.throws(() => check(tampered), (err: unknown) => err instanceof SamlError && err.code === 'signature');
+        return 'refused';
+      },
+    },
+  ];
+}
+
+function encCheck(file: string, route: Check['route']): Check[] {
+  const v = read(`outbound-xmlenc/${file}.json`) as EncVector;
+  const key = createPrivateKey(v.recipient_private_key_pem);
+  const root = () => new DOMParser().parseFromString(v.encrypted_xml, 'text/xml').documentElement as unknown as Element;
+  const tampered = v.encrypted_xml.replace(/(<xenc:EncryptedData[\s\S]*?<xenc:CipherValue>)([A-Za-z0-9+/])/, (_m, head: string, c: string) => `${head}${c === 'A' ? 'B' : 'A'}`);
+  return [
+    { name: `XML Encryption ${file}`, route, run: async () => decryptElement(root(), key) },
+    {
+      name: `XML Encryption ${file} altered`, route, run: async () => {
+        assert.throws(() => decryptElement(new DOMParser().parseFromString(tampered, 'text/xml').documentElement as unknown as Element, key),
+          (err: unknown) => err instanceof SamlError && err.code === 'decryption' && err.message === DECRYPTION_FAILED);
+        return 'refused';
+      },
+    },
+  ];
+}
+
+/** Resolves every waiter at once, so the tasks behind it start in the same turn. */
+function barrier(): { wait: () => Promise<void>; open: () => void } {
+  let open!: () => void;
+  const gate = new Promise<void>((r) => { open = r; });
+  return { wait: () => gate, open };
+}
+
+describe('both providers at once', () => {
+  const checks: Check[] = [
+    ...jwsCheck('RS256', 'standard'),
+    ...jwsCheck('ES256', 'standard'),
+    ...jwsCheck('EdDSA-ed25519', 'standard'),
+    ...jwsCheck('ML-DSA-44', 'standard'),
+    ...jwsCheck('ES256K', 'iya'),
+    ...jwsCheck('EdDSA-ed448', 'iya'),
+    ...jwsCheck('SLH-DSA-SHA2-128s', 'iya'),
+    ...jwsCheck('ML-DSA-44-ES256-draft07', 'iya'),
+    ...xmlCheck('rsa-sha256', 'standard'),
+    ...xmlCheck('rsa-sha512', 'standard'),
+    ...xmlCheck('rsa-sha384', 'iya'),
+    ...xmlCheck('ecdsa-sha256', 'iya'),
+    ...xmlCheck('ml-dsa-65', 'iya'),
+    ...encCheck('enc-rsa__aes256-gcm__rsa-oaep', 'standard'),
+    ...encCheck('enc-rsa__aes256-gcm__rsa-oaep-mgf1p', 'standard'),
+    ...encCheck('enc-ec-p256__aes256-gcm', 'iya'),
+    ...encCheck('ml-kem-768__aes256-gcm', 'iya'),
+  ];
+
+  it('mixes standard and iya routes', () => {
+    assert.ok(checks.some((c) => c.route === 'standard') && checks.some((c) => c.route === 'iya'));
+  });
+
+  it('answers every check, started together, as it answers alone', async () => {
+    const alone = new Map<string, string>();
+    for (const c of checks) alone.set(c.name, await c.run());
+    const ROUNDS = 4;
+    for (let round = 0; round < ROUNDS; round++) {
+      const gate = barrier();
+      // Every check three times, in an order that differs each round, all behind one gate.
+      const tasks = [...checks, ...checks, ...checks]
+        .map((c, i) => ({ c, k: (i * 7919 + round * 104729) % 997 }))
+        .sort((a, b) => a.k - b.k)
+        .map(({ c }) => (async () => {
+          await gate.wait();
+          return [c.name, await c.run()] as const;
+        })());
+      gate.open();
+      for (const [name, answer] of await Promise.all(tasks)) assert.equal(answer, alone.get(name), `${name}, round ${round}`);
+    }
+  });
+});
