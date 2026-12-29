@@ -24,7 +24,7 @@
 // (src/crypto/algorithms.ts): xml-encryption (src/crypto/standard-xmlenc.ts) when the key transport, its
 // OAEP digest and the content cipher all have a standard row (RSA-OAEP with AES-128/256-GCM), and this
 // library's own node:crypto code (src/crypto/iya-xmlenc.ts) otherwise: ECDH-ES, ML-KEM, the SHA-384 OAEP
-// digest and AES-192.
+// digest, AES-192 and AES-CBC.
 
 import type { KeyObject } from 'node:crypto';
 import { providerOf } from './crypto/algorithms.ts';
