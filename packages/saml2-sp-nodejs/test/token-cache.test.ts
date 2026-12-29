@@ -1098,32 +1098,79 @@ describe('token cache: bounded redelivery and the legacy replay key', () => {
     assert.equal(lines.length, 1);
   });
 
-  it('an event applied again from the retry list removes only sessions created at or before its iat', async () => {
+  for (const [skew, ends] of [[undefined, ['L-before', 'L-30s']], [0, ['L-before']]] as const) {
+    it(`an event applied again from the retry list ends only sessions created by its iat plus retryClockSkewMs (${skew ?? 'default 60000'})`, async () => {
+      const { store, set } = flakyStore();
+      const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
+      await index.add({ localId: 'L-before', person: 'urn:uuid:iat' });
+      const ended: string[] = [];
+      const r = new SignalsReceiver({
+        transmitter: t.url, sessionIndex: index, onEndSessions: (ids) => { ended.push(...ids); }, pollIntervalMs: 60_000, addSubjects: false, log: quiet,
+        retryWindowMs: 0, ...(skew !== undefined ? { retryClockSkewMs: skew } : {}),
+      });
+      await r.start();
+      r.stop();
+      set(true);
+      const base = Date.now();
+      queueSet(t, EVENT.accountDisabled, user('iat'));
+      await r.pollOnce();
+      assert.equal(r.retryListLength, 1);
+      // Sign-ins of the same person 30 s and 90 s after the event was issued.
+      for (const [id, after] of [['L-30s', 30_000], ['L-90s', 90_000]] as const) {
+        const now = mock.method(Date, 'now', () => base + after);
+        try {
+          await index.add({ localId: id, person: 'urn:uuid:iat' });
+        } finally {
+          now.mock.restore();
+        }
+      }
+      set(false);
+      await r.pollOnce();
+      assert.deepEqual(ended.sort(), [...ends].sort());
+      assert.equal(r.retryListLength, 0);
+      for (const id of ['L-before', 'L-30s', 'L-90s']) {
+        assert.equal(await index.containsAsync(id), !(ends as readonly string[]).includes(id), id);
+      }
+    });
+  }
+
+  it('with retryClockSkewMs 0, a session created later in the same second as the iat is still ended (iat is whole seconds)', async () => {
     const { store, set } = flakyStore();
     const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
-    await index.add({ localId: 'L-before', person: 'urn:uuid:iat' });
     const ended: string[] = [];
-    const r = new SignalsReceiver({ transmitter: t.url, sessionIndex: index, onEndSessions: (ids) => { ended.push(...ids); }, pollIntervalMs: 60_000, addSubjects: false, log: quiet, retryWindowMs: 0 });
+    const r = new SignalsReceiver({
+      transmitter: t.url, sessionIndex: index, onEndSessions: (ids) => { ended.push(...ids); }, pollIntervalMs: 60_000, addSubjects: false, log: quiet,
+      retryWindowMs: 0, retryClockSkewMs: 0,
+    });
     await r.start();
     r.stop();
+    const second = Math.floor(Date.now() / 1000) * 1000;
+    const at = (ms: number) => mock.method(Date, 'now', () => second + ms);
+    let now = at(100);
+    try {
+      queueSet(t, EVENT.accountDisabled, user('same-second'));
+    } finally {
+      now.mock.restore();
+    }
     set(true);
-    queueSet(t, EVENT.accountDisabled, user('iat'));
     await r.pollOnce();
     assert.equal(r.retryListLength, 1);
-    // A new sign-in of the same person after the event was issued.
-    const later = Date.now() + 10_000;
-    const now = mock.method(Date, 'now', () => later);
+    now = at(900);
     try {
-      await index.add({ localId: 'L-after', person: 'urn:uuid:iat' });
+      await index.add({ localId: 'L-same-second', person: 'urn:uuid:same-second' });
+    } finally {
+      now.mock.restore();
+    }
+    now = at(1000);
+    try {
+      await index.add({ localId: 'L-next-second', person: 'urn:uuid:same-second' });
     } finally {
       now.mock.restore();
     }
     set(false);
     await r.pollOnce();
-    assert.deepEqual(ended, ['L-before']);
-    assert.equal(r.retryListLength, 0);
-    assert.equal(await index.containsAsync('L-after'), true, 'the later sign-in survives');
-    assert.equal(await index.containsAsync('L-before'), false);
+    assert.deepEqual(ended, ['L-same-second']);
+    assert.equal(await index.containsAsync('L-next-second'), true);
   });
 
   it('the retry list is bounded: the oldest is dropped, and that is logged', async () => {

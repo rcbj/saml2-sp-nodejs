@@ -47,6 +47,8 @@ const APPLIED_MAX = 10_000;
 export const DEFAULT_RETRY_WINDOW_MS = 15 * 60_000;
 /** Default {@link SignalsReceiverOptions.retryListSize}. */
 export const DEFAULT_RETRY_LIST_SIZE = 10_000;
+/** Default {@link SignalsReceiverOptions.retryClockSkewMs}: 60 seconds. */
+export const DEFAULT_RETRY_CLOCK_SKEW_MS = 60_000;
 /** What setErrs says about a SET refused after the retry window: fixed text, nothing about its subject. */
 const NOT_APPLIED = { err: 'invalid_request', description: 'The event could not be applied' };
 
@@ -125,6 +127,12 @@ export interface SignalsReceiverOptions {
   retryWindowMs?: number;
   /** How many events the retry list holds; when it is full the oldest is dropped, and that is logged. Default 10000. */
   retryListSize?: number;
+  /**
+   * When an event is applied again from the retry list it ends only sessions created at or before the
+   * SET's `iat` plus this many milliseconds. Transmitter and application clocks can differ, and signing a
+   * re-sign-in out once more is the safer error than missing a revocation. Default 60000; `0` = none.
+   */
+  retryClockSkewMs?: number;
   /** The clock for `retryWindowMs`, in milliseconds. Default `Date.now`. */
   now?: () => number;
   /** The SAML attribute holding the person's subject. Default iya-sts's (and AD FS's) `nameidentifier` claim. */
@@ -214,6 +222,7 @@ export class SignalsReceiver {
       pollIntervalMs: 5000,
       retryWindowMs: DEFAULT_RETRY_WINDOW_MS,
       retryListSize: DEFAULT_RETRY_LIST_SIZE,
+      retryClockSkewMs: DEFAULT_RETRY_CLOCK_SKEW_MS,
       now: Date.now,
       maxEvents: 50,
       log: console,
@@ -461,7 +470,8 @@ export class SignalsReceiver {
   }
 
   async #pollNow(): Promise<boolean> {
-    await this.#applyRetryList();
+    // Only when something is waiting: an empty list adds no turn before the subject calls go out.
+    if (this.#retry.size) await this.#applyRetryList();
     await this.#sendSubjectCalls();
     const url = this.#stream!.delivery!.endpoint_url!;
     const ack = this.#ack.splice(0);
@@ -652,7 +662,8 @@ export class SignalsReceiver {
    * onEndSessions is called with them. A failing removal throws (the SET is retried); a failing
    * onEndSessions is the application's, and is logged once with fixed text: the SET is acknowledged.
    * With `notAfter` (an event applied again from the retry list) only sessions created at or before
-   * that time, in seconds, are removed, so a later sign-in is never ended by an old event.
+   * that time, in seconds, plus `retryClockSkewMs` are removed, so a later sign-in is not ended by an
+   * old event.
    */
   async #apply(event: SignalEvent, removed: Set<string>, notAfter: number | undefined): Promise<void> {
     event.ended = false;
@@ -679,14 +690,19 @@ export class SignalsReceiver {
     removed.clear();
   }
 
-  /** The ids, of those given, whose session was created at or before `iat` (seconds), or of unknown age. */
+  /**
+   * The ids, of those given, whose session was created at or before `iat` plus `retryClockSkewMs`, or
+   * of unknown age. `iat` is whole seconds, so the creation time is rounded down to whole seconds first:
+   * a session created later in the same second as the iat is not spared.
+   */
   async #createdBy(ids: string[], iat: number): Promise<string[]> {
     const since = this.#index.trackedSince?.bind(this.#index);
     if (!since) return ids;
+    const limit = iat * 1000 + Math.max(0, this.#o.retryClockSkewMs);
     const out: string[] = [];
     for (const id of ids) {
       const at = await since(id);
-      if (at === undefined || Math.floor(at / 1000) <= iat) out.push(id);
+      if (at === undefined || Math.floor(at / 1000) * 1000 <= limit) out.push(id);
     }
     return out;
   }

@@ -35,7 +35,7 @@ export type { DecryptOptions } from './encryption.ts';
 export { encryptionMethods } from './metadata.ts';
 export { SIGNATURE_METHODS, digestMethodFor, signatureMethodFor } from './xml-algorithms.ts';
 export type { KeyPair, KeyPairOptions } from './x509.ts';
-export { DEFAULT_RETRY_LIST_SIZE, DEFAULT_RETRY_WINDOW_MS, SignalsReceiver, addSubjectsSetting } from './ssf/receiver.ts';
+export { DEFAULT_RETRY_CLOCK_SKEW_MS, DEFAULT_RETRY_LIST_SIZE, DEFAULT_RETRY_WINDOW_MS, SignalsReceiver, addSubjectsSetting } from './ssf/receiver.ts';
 export type { SignalEvent, SignalsReceiverOptions } from './ssf/receiver.ts';
 export { MemorySessionIndex, MemorySessionStore, StoreSessionIndex, trackedFrom, DEFAULT_SUBJECT_ATTRIBUTE } from './ssf/session-index.ts';
 export type { SessionIndex, SessionIndexOptions, SessionStore, StoredEntry, StoreSessionIndexOptions, TrackedSession } from './ssf/session-index.ts';
