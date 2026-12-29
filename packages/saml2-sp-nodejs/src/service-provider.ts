@@ -37,6 +37,14 @@ export interface ServiceProviderOptions {
    * nothing shared.
    */
   cacheKeyProvider?: CacheKeyProvider;
+  /**
+   * For a rolling upgrade of an application `replayCache` shared with processes of an earlier version,
+   * which key it by the assertion's issuer and ID as they are: each assertion is checked and recorded
+   * under that key too, after its hashed slots, so a replay is caught whichever version saw it first.
+   * Default true. Set false once every process is upgraded, so the cache holds hashes only. The default
+   * in-memory cache is never shared and ignores it.
+   */
+  legacyReplayKeys?: boolean;
 }
 
 /** Per sign-in choices; each defaults to the configuration. */
@@ -98,7 +106,9 @@ export class ServiceProvider {
   constructor(config: ResolvedConfig, idp: IdpMetadata | undefined, options: ServiceProviderOptions = {}) {
     this.config = config;
     this.#idp = idp;
-    this.#replayCache = new HashedReplayCache(options.replayCache ?? new MemoryReplayCache(), options.cacheKeyProvider);
+    this.#replayCache = new HashedReplayCache(options.replayCache ?? new MemoryReplayCache(), options.cacheKeyProvider, {
+      legacyRawKeys: options.replayCache !== undefined && options.legacyReplayKeys !== false,
+    });
   }
 
   /** Builds a service provider from a configuration object and loads the identity provider's metadata. */

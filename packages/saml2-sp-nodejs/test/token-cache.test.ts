@@ -480,7 +480,7 @@ describe('token cache: the replay cache', () => {
       const inner = new MemoryReplayCache();
       const shared: ReplayCache = { checkAndRecord: async (id, until) => { seen.push(id); await tick(); return inner.checkAndRecord(id, until); } };
       const keys = staticKeys();
-      const options = { replayCache: shared, ...(withProvider ? { cacheKeyProvider: keys } : {}) };
+      const options = { replayCache: shared, legacyReplayKeys: false, ...(withProvider ? { cacheKeyProvider: keys } : {}) };
       const config = { entityId: SP_ENTITY, acsUrl: ACS, privateKey: SP_KEY, certificate: SP_CERT, idpMetadata: idpMetadata() };
       const one = await ServiceProvider.create(config, options);
       const two = await ServiceProvider.create(config, options);
@@ -1027,5 +1027,188 @@ describe('token cache: review fixes, stores', () => {
     assert.equal(await cache.checkAndRecord('idp thenable-1', until), false);
     assert.equal(await cache.checkAndRecord('idp thenable-1', until), true);
     assert.ok(seen.includes(slotKeyWith(keys.indexKey(), 'idp thenable-1')), 'the keyed slot was recorded');
+  });
+});
+
+describe('token cache: bounded redelivery and the legacy replay key', () => {
+  let t: Transmitter;
+  before(async () => { t = await startTransmitter(); });
+  after(async () => { await t.close(); });
+  const user = (person: string) => ({ format: 'iss_sub', iss: t.url, sub: `urn:uuid:${person}` });
+
+  /** A store whose lookups fail while `broken` is true. */
+  function flakyStore(): { store: MemorySessionStore & object; inner: MemorySessionStore; set: (b: boolean) => void } {
+    const inner = new MemorySessionStore();
+    let broken = false;
+    const store = {
+      get: (s: string) => inner.get(s), set: (s: string, e: never) => inner.set(s, e), delete: (s: string) => inner.delete(s),
+      compareAndSet: (s: string, v: string | undefined, n: never) => inner.compareAndSet(s, v, n),
+      addMember: (n: string, m: string) => inner.addMember(n, m), removeMember: (n: string, m: string) => inner.removeMember(n, m),
+      members: (n: string) => {
+        if (broken) throw new Error('store connection reset');
+        return inner.members(n);
+      },
+    } as unknown as MemorySessionStore;
+    return { store, inner, set: (b) => { broken = b; } };
+  }
+
+  function recordingLog(): { log: Pick<Console, 'info' | 'warn' | 'error'>; lines: string[] } {
+    const lines: string[] = [];
+    return { lines, log: { info() {}, warn: (m: string) => { lines.push(m); }, error: (m: string) => { lines.push(m); } } };
+  }
+
+  it('a SET whose removal fails stays unacknowledged for the window, whatever the deliveries; then it is refused, retry-listed, logged once, and applied on recovery', async () => {
+    const { store, set } = flakyStore();
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
+    await index.add({ localId: 'L-rd', person: 'urn:uuid:rd' });
+    let clock = Date.parse('2027-01-05T10:00:00Z');
+    const ended: string[] = [];
+    const { log, lines } = recordingLog();
+    const r = new SignalsReceiver({ transmitter: t.url, sessionIndex: index, onEndSessions: (ids) => { ended.push(...ids); }, pollIntervalMs: 60_000, addSubjects: false, log, now: () => clock });
+    await r.start();
+    r.stop();
+    set(true);
+    const jti = queueSet(t, EVENT.accountDisabled, user('rd'));
+    for (let i = 0; i < 8; i++) {
+      await r.pollOnce();
+      clock += MINUTE;
+    }
+    await r.pollOnce();
+    assert.ok(t.queue.has(jti), 'still waiting at the transmitter after nine deliveries inside the window');
+    assert.equal(t.acked.includes(jti), false);
+    assert.equal(jti in t.setErrs, false);
+    assert.equal(r.retryListLength, 0);
+    assert.deepEqual(lines, [], 'nothing logged inside the window');
+    clock += 15 * MINUTE;
+    await r.pollOnce(); // refused: put in setErrs, retry-listed
+    await r.pollOnce(); // the setErrs reaches the transmitter
+    assert.ok(jti in t.setErrs, 'refused after the window');
+    assert.equal(t.acked.includes(jti), false);
+    assert.equal(r.retryListLength, 1);
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.equal(lines.length, 1, `one log line: ${lines.join(' | ')}`);
+    assert.ok(!lines[0]!.includes(jti) && !lines[0]!.includes('rd'), 'no identifiers in it');
+    assert.deepEqual(ended, []);
+    set(false);
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-rd'], 'applied from the retry list');
+    assert.equal(r.retryListLength, 0, 'and it left the list');
+    assert.equal(await index.containsAsync('L-rd'), false);
+    assert.equal(lines.length, 1);
+  });
+
+  it('an event applied again from the retry list removes only sessions created at or before its iat', async () => {
+    const { store, set } = flakyStore();
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
+    await index.add({ localId: 'L-before', person: 'urn:uuid:iat' });
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: t.url, sessionIndex: index, onEndSessions: (ids) => { ended.push(...ids); }, pollIntervalMs: 60_000, addSubjects: false, log: quiet, retryWindowMs: 0 });
+    await r.start();
+    r.stop();
+    set(true);
+    queueSet(t, EVENT.accountDisabled, user('iat'));
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 1);
+    // A new sign-in of the same person after the event was issued.
+    const later = Date.now() + 10_000;
+    const now = mock.method(Date, 'now', () => later);
+    try {
+      await index.add({ localId: 'L-after', person: 'urn:uuid:iat' });
+    } finally {
+      now.mock.restore();
+    }
+    set(false);
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-before']);
+    assert.equal(r.retryListLength, 0);
+    assert.equal(await index.containsAsync('L-after'), true, 'the later sign-in survives');
+    assert.equal(await index.containsAsync('L-before'), false);
+  });
+
+  it('the retry list is bounded: the oldest is dropped, and that is logged', async () => {
+    const { store, set } = flakyStore();
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
+    const { log, lines } = recordingLog();
+    const r = new SignalsReceiver({ transmitter: t.url, sessionIndex: index, onEndSessions: () => {}, pollIntervalMs: 60_000, addSubjects: false, log, retryWindowMs: 0, retryListSize: 2 });
+    await r.start();
+    r.stop();
+    set(true);
+    for (const p of ['b1', 'b2', 'b3']) queueSet(t, EVENT.accountDisabled, user(p));
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 2);
+    assert.equal(lines.filter((l) => /full; the oldest was dropped/.test(l)).length, 1);
+    set(false);
+  });
+
+  it('a throwing onEndSessions: the index removals are done first, the SET is acknowledged, and one line is logged', async () => {
+    const index = new StoreSessionIndex({ store: new MemorySessionStore(), cacheKeyProvider: staticKeys() });
+    await index.add({ localId: 'L-cb', person: 'urn:uuid:cb' });
+    const { log, lines } = recordingLog();
+    let sawIndex: boolean | undefined;
+    const r = new SignalsReceiver({
+      transmitter: t.url, sessionIndex: index, pollIntervalMs: 60_000, addSubjects: false, log,
+      onEndSessions: async () => {
+        sawIndex = await index.containsAsync('L-cb');
+        throw new Error('app store down for L-cb');
+      },
+    });
+    await r.start();
+    r.stop();
+    const jti = queueSet(t, EVENT.accountDisabled, user('cb'));
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.equal(sawIndex, false, 'removed from the index before the application was called');
+    assert.ok(t.acked.includes(jti), 'acknowledged');
+    assert.equal(jti in t.setErrs, false);
+    assert.equal(r.retryListLength, 0);
+    assert.equal(lines.length, 1);
+    assert.ok(!lines[0]!.includes('L-cb') && !lines[0]!.includes(jti));
+  });
+
+  it('a shared replay cache is also checked and recorded under the raw key an earlier version used (legacyReplayKeys, on by default)', async () => {
+    const config = { entityId: SP_ENTITY, acsUrl: ACS, privateKey: SP_KEY, certificate: SP_CERT, idpMetadata: idpMetadata() };
+    // An earlier version recorded `${idpEntityId} ${assertionId}` as it is.
+    const seen: string[] = [];
+    const first = new MemoryReplayCache();
+    const recording: ReplayCache = { checkAndRecord: (id, until) => { seen.push(id); return first.checkAndRecord(id, until); } };
+    const one = await ServiceProvider.create(config, { replayCache: recording });
+    const request = one.login();
+    const assertion = signedAssertion({ inResponseTo: request.id, nameId: 'lg', mail: 'lg@example.com', sessionIndex: 'idp-lg' });
+    const body = { SAMLResponse: Buffer.from(responseXml({ inResponseTo: request.id, assertion: assertion.xml })).toString('base64') };
+    const who = await one.acs({ method: 'POST', url: '/saml/acs', body }, { requestId: request.id });
+    const raw = seen.find((id) => id.endsWith(` ${who.assertionId}`));
+    assert.ok(raw, 'recorded under the raw key too');
+    const older = new MemoryReplayCache();
+    older.checkAndRecord(raw!, new Date(Date.now() + HOUR));
+    const two = await ServiceProvider.create(config, { replayCache: older });
+    await assert.rejects(two.acs({ method: 'POST', url: '/saml/acs', body }, { requestId: request.id }), (err: unknown) => err instanceof SamlError && err.code === 'replay');
+    const olderAgain = new MemoryReplayCache();
+    olderAgain.checkAndRecord(raw!, new Date(Date.now() + HOUR));
+    const off = await ServiceProvider.create(config, { replayCache: olderAgain, legacyReplayKeys: false });
+    const who3 = await off.acs({ method: 'POST', url: '/saml/acs', body }, { requestId: request.id });
+    assert.equal(who3.assertionId, who.assertionId, 'with legacyReplayKeys false the raw key is not read');
+  });
+
+  it('a version count at 2^53 - 1 starts a fresh generation rather than an inexact count', async () => {
+    const store = new MemorySessionStore();
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
+    await index.add({ localId: 'L-v', person: 'urn:uuid:v' });
+    const [slot, entry] = [...store.entries()][0]!;
+    store.set(slot, { ...entry, version: `gen.${Number.MAX_SAFE_INTEGER}` });
+    await index.add({ localId: 'L-v', person: 'urn:uuid:v' });
+    const version = store.get(slot)!.version;
+    assert.notEqual(version.split('.')[0], 'gen');
+    assert.ok(version.endsWith('.1'));
+  });
+
+  it('the memory index warns once when it evicts a live session, counts every eviction, and calls onEvict', () => {
+    const { log, lines } = recordingLog();
+    const evicted: string[] = [];
+    const index = new MemorySessionIndex(2, { log, onEvict: (id) => { evicted.push(id); } });
+    for (const id of ['e1', 'e2', 'e3', 'e4']) index.add({ localId: id, person: `urn:uuid:${id}` });
+    assert.deepEqual(evicted, ['e1', 'e2']);
+    assert.equal(index.evicted, 2);
+    assert.equal(lines.length, 1);
   });
 });

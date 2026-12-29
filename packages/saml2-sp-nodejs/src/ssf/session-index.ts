@@ -57,6 +57,12 @@ export interface SessionIndex {
   containsAsync?(localId: string): Promise<boolean>;
   /** {@link take} for an index over an asynchronous store; used instead of `take` when present. */
   takeAsync?(localId: string): Promise<TrackedSession | undefined>;
+  /**
+   * When `localId` was tracked, in milliseconds since the epoch, or undefined when it is not. The
+   * receiver uses it so an event applied again later ends only sessions that existed when it was issued;
+   * an index without it has every session it finds ended.
+   */
+  trackedSince?(localId: string): number | undefined | Promise<number | undefined>;
 }
 
 /** The index's defaults: no idle timeout (a revocation always finds a session nobody touched), a 30-day absolute lifetime. */
@@ -73,6 +79,11 @@ export interface SessionIndexOptions extends CacheLifetimes {
    * `decideSession()`) then answer false for the forgotten session.
    */
   onEvict?: (localId: string) => void;
+  /**
+   * {@link MemorySessionIndex} only: where the first eviction of a live session is logged as a warning
+   * (once per index; {@link MemorySessionIndex.evicted} counts them all). Default console.
+   */
+  log?: Pick<Console, 'warn'>;
 }
 
 /** What an entry holds once opened. Times are milliseconds since the epoch. */
@@ -157,6 +168,8 @@ export class MemorySessionIndex implements SessionIndex {
   /** No entry's deadline is earlier than this; a sweep for expired entries runs only once it has passed. */
   #nextDeadline = Infinity;
   readonly #onEvict: ((localId: string) => void) | undefined;
+  readonly #log: Pick<Console, 'warn'>;
+  #evicted = 0;
   readonly #sets = new Map<string, Set<string>>();
   readonly #keys = new RandomCacheKeyProvider();
   readonly #max: number;
@@ -168,6 +181,12 @@ export class MemorySessionIndex implements SessionIndex {
     this.#life = lifetimesOf(options, INDEX_LIFETIMES);
     this.#ns = options.namespace ?? DEFAULT_NAMESPACE;
     this.#onEvict = options.onEvict;
+    this.#log = options.log ?? console;
+  }
+
+  /** How many live sessions were forgotten because the index was full. */
+  get evicted(): number {
+    return this.#evicted;
   }
 
   #slot(localId: string): string {
@@ -237,6 +256,9 @@ export class MemorySessionIndex implements SessionIndex {
     if (this.#entries.size >= this.#max) this.#sweep(d.createdAt);
     while (this.#entries.size >= this.#max) {
       const oldest = this.#entries.keys().next().value!;
+      if (this.#evicted++ === 0) {
+        this.#log.warn('saml2-sp: the session index is full of live sessions and forgot the oldest; a revocation can no longer find it. Raise its size, or pass onEvict to end such sessions in the application; later evictions are counted in evicted, not logged');
+      }
       if (this.#onEvict) {
         const live = this.#open(oldest);
         this.#drop(oldest);
@@ -269,6 +291,11 @@ export class MemorySessionIndex implements SessionIndex {
       this.#entries.set(slot, { env: seal(this.#keys.current(), this.#ns, slot, Buffer.from(JSON.stringify(next), 'utf8')), sets, deadline: this.#deadline(next) });
     }
     return true;
+  }
+
+  trackedSince(localId: string): number | undefined {
+    const d = this.#open(this.#slot(localId));
+    return d && d.localId === localId ? d.createdAt : undefined;
   }
 
   /** The tracked session, and it is no longer tracked. */
@@ -464,7 +491,8 @@ type Read = { version: string; d?: EntryData } | undefined;
 function nextVersion(version: string | undefined): string {
   const dot = version?.lastIndexOf('.') ?? -1;
   const count = dot > 0 ? Number(version!.slice(dot + 1)) : NaN;
-  if (!version || !Number.isSafeInteger(count)) return `${randomBytes(16).toString('base64url')}.1`;
+  // A count about to leave the safe integers starts a fresh generation, so `count + 1` is always exact.
+  if (!version || !Number.isSafeInteger(count) || count >= Number.MAX_SAFE_INTEGER) return `${randomBytes(16).toString('base64url')}.1`;
   return `${version.slice(0, dot)}.${count + 1}`;
 }
 const CAS_ATTEMPTS = 16;
@@ -614,6 +642,13 @@ export class StoreSessionIndex implements SessionIndex {
       await this.#cas(slot, e.version, { version: nextVersion(e.version), value: await this.#value(slot, { ...e.d, lastUsedAt: now }) });
     }
     return true;
+  }
+
+  async trackedSince(localId: string): Promise<number | undefined> {
+    const e = await this.#read(await this.#slot(localId));
+    // A row under a kid this process does not hold: not "untracked".
+    if (e && !e.d) throw new CacheKeyUnavailableError();
+    return e?.d && e.d.localId === localId ? e.d.createdAt : undefined;
   }
 
   async takeAsync(localId: string): Promise<TrackedSession | undefined> {

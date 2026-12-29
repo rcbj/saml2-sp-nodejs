@@ -43,6 +43,32 @@ export function trimTrailingSlashes(s: string): string {
 const POLL_METHOD = 'urn:ietf:rfc:8936';
 /** How many applied jtis the receiver remembers, to acknowledge a redelivery without applying it again. */
 const APPLIED_MAX = 10_000;
+/** Default {@link SignalsReceiverOptions.retryWindowMs}: 15 minutes. */
+export const DEFAULT_RETRY_WINDOW_MS = 15 * 60_000;
+/** Default {@link SignalsReceiverOptions.retryListSize}. */
+export const DEFAULT_RETRY_LIST_SIZE = 10_000;
+/** What setErrs says about a SET refused after the retry window: fixed text, nothing about its subject. */
+const NOT_APPLIED = { err: 'invalid_request', description: 'The event could not be applied' };
+
+/** The library's own removal for an event failed (the index or a key): the SET is retried, not acknowledged. */
+class RemovalFailed extends Error {
+  readonly events: SignalEvent[];
+  constructor(events: SignalEvent[]) {
+    super('the sessions an event names could not be removed from the index');
+    this.events = events;
+  }
+}
+
+/**
+ * One event on the retry list: the SET's `iat` (seconds), so that only sessions created at or before
+ * it are removed when it is applied again, and the local ids already removed from the index whose
+ * onEndSessions is still owed.
+ */
+interface RetryItem {
+  event: SignalEvent;
+  iat: number | undefined;
+  removed: Set<string>;
+}
 
 /** One verified event, as handed to the application. */
 export interface SignalEvent {
@@ -84,6 +110,23 @@ export interface SignalsReceiverOptions {
   idleTimeout?: number;
   /** For the default index: milliseconds a tracked session may live. Default 30 days; `0` = off. */
   absoluteLifetime?: number;
+  /**
+   * For the default index: called with a session's local id when the index is full of live sessions and
+   * forgets it, so the application can end it too (a revocation can no longer find it). The first such
+   * eviction is logged as a warning either way.
+   */
+  onEvict?: (localId: string) => void;
+  /**
+   * Milliseconds, from the first time ending a SET's sessions failed (a store or key error, a row this
+   * process cannot read, or onEndSessions throwing), during which the SET is neither acknowledged nor
+   * reported, so the transmitter delivers it again. After that it is reported in `setErrs` and its events
+   * are kept on a retry list, applied again at the start of every later poll. Default 15 minutes.
+   */
+  retryWindowMs?: number;
+  /** How many events the retry list holds; when it is full the oldest is dropped, and that is logged. Default 10000. */
+  retryListSize?: number;
+  /** The clock for `retryWindowMs`, in milliseconds. Default `Date.now`. */
+  now?: () => number;
   /** The SAML attribute holding the person's subject. Default iya-sts's (and AD FS's) `nameidentifier` claim. */
   subjectAttribute?: string;
   /** A description of the stream, shown at the transmitter. */
@@ -134,7 +177,7 @@ interface StreamConfig {
 }
 
 export class SignalsReceiver {
-  readonly #o: Required<Omit<SignalsReceiverOptions, 'headers' | 'tls' | 'subjectAttribute' | 'description' | 'pep' | 'addSubjects'>> & SignalsReceiverOptions;
+  readonly #o: Required<Omit<SignalsReceiverOptions, 'headers' | 'tls' | 'subjectAttribute' | 'description' | 'pep' | 'addSubjects' | 'onEvict'>> & SignalsReceiverOptions;
   readonly #index: SessionIndex;
   #eventsRequested: string[];
   #addSubjects: boolean;
@@ -165,8 +208,13 @@ export class SignalsReceiver {
       sessionIndex: options.sessionIndex ?? new MemorySessionIndex(undefined, {
         ...(options.idleTimeout !== undefined ? { idleTimeout: options.idleTimeout } : {}),
         ...(options.absoluteLifetime !== undefined ? { absoluteLifetime: options.absoluteLifetime } : {}),
+        ...(options.onEvict ? { onEvict: options.onEvict } : {}),
+        log: options.log ?? console,
       }),
       pollIntervalMs: 5000,
+      retryWindowMs: DEFAULT_RETRY_WINDOW_MS,
+      retryListSize: DEFAULT_RETRY_LIST_SIZE,
+      now: Date.now,
       maxEvents: 50,
       log: console,
       ...options,
@@ -413,6 +461,7 @@ export class SignalsReceiver {
   }
 
   async #pollNow(): Promise<boolean> {
+    await this.#applyRetryList();
     await this.#sendSubjectCalls();
     const url = this.#stream!.delivery!.endpoint_url!;
     const ack = this.#ack.splice(0);
@@ -436,12 +485,21 @@ export class SignalsReceiver {
         this.#ack.push(jti);
         continue;
       }
+      // Refused after the retry window, and delivered again anyway: refused again, its events still
+      // on the retry list.
+      if (this.#retry.has(jti)) {
+        this.#errs[jti] = NOT_APPLIED;
+        continue;
+      }
       try {
         await this.#handle(jti, token);
         this.#remember(jti);
+        this.#retrying.delete(jti);
         this.#ack.push(jti);
       } catch (err) {
-        if (err instanceof SamlError && (err.code === 'signature' || err.code === 'validation')) {
+        if (err instanceof RemovalFailed) {
+          if (this.#deferOrWait(jti, err.events) === 'deferred') this.#errs[jti] = NOT_APPLIED;
+        } else if (err instanceof SamlError && (err.code === 'signature' || err.code === 'validation')) {
           // RFC 8936 section 2.4: a SET the receiver could not accept is reported, not acknowledged.
           const description = err.message;
           this.#o.log.warn(`ssf: SET ${jti} refused: ${description}`);
@@ -450,13 +508,93 @@ export class SignalsReceiver {
           // The SET is valid but could not be applied (a store or key error, a row this process cannot
           // read). Neither acknowledged nor reported, so the transmitter delivers it again: a SET in
           // setErrs is dropped, and an acknowledged one is gone.
-          const code = err instanceof SamlError ? err.code : 'error';
-          this.#o.log.warn(`ssf: SET ${jti} not applied yet (${code}); it will be delivered again`);
+          // Logged once per SET, with fixed text.
+          if (!this.#noted.has(jti)) {
+            this.#noted.add(jti);
+            if (this.#noted.size > APPLIED_MAX) this.#noted.delete(this.#noted.values().next().value!);
+            this.#o.log.warn('ssf: a SET could not be applied yet; it will be delivered again');
+          }
         }
       }
     }
     return !!body.moreAvailable;
   }
+
+  /**
+   * jti -> when removing its sessions first failed, and per event the local ids already removed from
+   * the index whose onEndSessions is still owed. At most {@link APPLIED_MAX}, oldest dropped.
+   */
+  readonly #retrying = new Map<string, { first: number; removed: Set<string>[] }>();
+  /** jti -> the events of a SET refused after the retry window, still to be applied. In memory only. */
+  readonly #retry = new Map<string, RetryItem[]>();
+  #retryCount = 0;
+
+  /** How many events are waiting on the retry list (see {@link SignalsReceiverOptions.retryWindowMs}). */
+  get retryListLength(): number {
+    return this.#retryCount;
+  }
+
+  /** The removed-but-not-yet-told ids of a SET's events, kept across its deliveries. */
+  #removedFor(jti: string, count: number): Set<string>[] {
+    let entry = this.#retrying.get(jti);
+    if (!entry) {
+      entry = { first: Number.NaN, removed: [] };
+      this.#retrying.set(jti, entry);
+      if (this.#retrying.size > APPLIED_MAX) this.#retrying.delete(this.#retrying.keys().next().value!);
+    }
+    while (entry.removed.length < count) entry.removed.push(new Set());
+    return entry.removed;
+  }
+
+  /**
+   * A SET whose removal failed. Within retryWindowMs of its first failure the answer is `wait`: neither
+   * acknowledged nor reported, whatever the number of deliveries. After it the events go on the retry
+   * list, the SET is logged once, and the answer is `deferred`.
+   */
+  #deferOrWait(jti: string, events: SignalEvent[]): 'wait' | 'deferred' {
+    const now = this.#o.now();
+    const removed = this.#removedFor(jti, events.length);
+    const entry = this.#retrying.get(jti)!;
+    if (Number.isNaN(entry.first)) entry.first = now;
+    if (now - entry.first < this.#o.retryWindowMs) return 'wait';
+    this.#retrying.delete(jti);
+    this.#retry.set(jti, events.map((event, i) => ({ event, iat: event.iat, removed: removed[i]! })));
+    this.#retryCount += events.length;
+    let dropped = 0;
+    while (this.#retryCount > this.#o.retryListSize && this.#retry.size) {
+      const [oldest, list] = this.#retry.entries().next().value!;
+      list.shift();
+      this.#retryCount--;
+      dropped++;
+      if (!list.length) this.#retry.delete(oldest);
+    }
+    // Once per SET, with fixed text: no subject and no identifier.
+    this.#o.log.error('ssf: a SET could not be applied in time; it was refused to the transmitter and will be applied again here');
+    if (dropped) this.#o.log.error('ssf: the list of events to apply again is full; the oldest was dropped');
+    return 'deferred';
+  }
+
+  /** Applies each event on the retry list again; one that succeeds leaves the list. */
+  async #applyRetryList(): Promise<void> {
+    for (const [jti, list] of [...this.#retry]) {
+      while (list.length) {
+        const item = list[0]!;
+        try {
+          await this.#apply(item.event, item.removed, item.iat);
+        } catch {
+          // Still cannot be applied: kept for the next poll. Logged once, when it was refused.
+          break;
+        }
+        list.shift();
+        this.#retryCount--;
+        await this.#runHandlers(item.event);
+      }
+      if (!list.length) this.#retry.delete(jti);
+    }
+  }
+
+  /** The jtis whose failure to apply (other than a removal) has been logged, at most {@link APPLIED_MAX}. */
+  readonly #noted = new Set<string>();
 
   /** The jtis applied, newest last, at most {@link APPLIED_MAX}. */
   readonly #applied = new Set<string>();
@@ -485,36 +623,85 @@ export class SignalsReceiver {
     const events = payload.events as Record<string, Record<string, unknown>> | undefined;
     if (!events || typeof events !== 'object' || !Object.keys(events).length) throw new SamlError('validation', 'the SET carries no events');
 
-    for (const [type, body] of Object.entries(events)) {
-      const subject = subjectOf(payload.sub_id ?? (body as Record<string, unknown>)?.subject, this.#config!.issuer);
-      const sessions = await this.#sessionsFor(type, subject);
-      const ends = this.#o.endOn.includes(type) && sessions.length > 0;
-      const event: SignalEvent = {
-        type, payload: body ?? {}, subject, jti, sessions, ended: ends,
-        iat: typeof payload.iat === 'number' ? payload.iat : undefined,
-        txn: typeof payload.txn === 'string' ? payload.txn : undefined,
-      };
-      if (ends) {
-        try {
-          await this.#o.onEndSessions(sessions, event);
-        } catch (err) {
-          // The SET was valid; the application failed to end its sessions. Logged loudly and still
-          // acknowledged, for the reason above, and the sessions stay in the index so a later account
-          // event can still find them.
-          this.#o.log.error(`ssf: onEndSessions threw for ${type} (SET ${jti} is still acknowledged): ${(err as Error).message}`);
-          event.ended = false;
-        }
-        if (event.ended) for (const id of sessions) await this.#forget(id);
+    const all: SignalEvent[] = Object.entries(events).map(([type, body]) => ({
+      type, payload: body ?? {}, subject: subjectOf(payload.sub_id ?? (body as Record<string, unknown>)?.subject, this.#config!.issuer),
+      jti, sessions: [], ended: false,
+      iat: typeof payload.iat === 'number' ? payload.iat : undefined,
+      txn: typeof payload.txn === 'string' ? payload.txn : undefined,
+    }));
+    // First every event's sessions are ended; only when all of them were does any handler run, so a
+    // SET that has to be delivered again does not run a handler twice.
+    const removed = this.#retrying.get(jti)?.removed ?? [];
+    for (const [i, event] of all.entries()) {
+      try {
+        await this.#apply(event, removed[i] ?? (removed[i] = new Set()), undefined);
+      } catch {
+        // Why it failed is not logged here: the SET is retried, and logged once if it is refused. What
+        // was removed before the failure is kept, so the application is still told about it.
+        const kept = this.#removedFor(jti, all.length);
+        removed.forEach((ids, n) => { for (const id of ids) kept[n]!.add(id); });
+        throw new RemovalFailed(all);
       }
-      // A handler's failure is the APPLICATION's, not the SET's: it is logged, the other handlers still
-      // run, and the SET is still acknowledged. Reporting it in setErrs would tell the transmitter a valid
-      // SET was invalid, and the transmitter drops what it is told is invalid.
-      for (const h of [...(this.#handlers.get(type) ?? []), ...(this.#handlers.get('*') ?? [])]) {
-        try {
-          await h(event);
-        } catch (err) {
-          this.#o.log.error(`ssf: a handler for ${type} threw (SET ${jti} is still acknowledged): ${(err as Error).message}`);
-        }
+    }
+    for (const event of all) await this.#runHandlers(event);
+  }
+
+  /**
+   * Ends the local sessions one event names. The library's own removals come FIRST: each session is
+   * removed from the index, and its id kept in `removed` until the application has been told. Then
+   * onEndSessions is called with them. A failing removal throws (the SET is retried); a failing
+   * onEndSessions is the application's, and is logged once with fixed text: the SET is acknowledged.
+   * With `notAfter` (an event applied again from the retry list) only sessions created at or before
+   * that time, in seconds, are removed, so a later sign-in is never ended by an old event.
+   */
+  async #apply(event: SignalEvent, removed: Set<string>, notAfter: number | undefined): Promise<void> {
+    event.ended = false;
+    if (!this.#o.endOn.includes(event.type)) {
+      event.sessions = await this.#sessionsFor(event.type, event.subject);
+      return;
+    }
+    let found = await this.#sessionsFor(event.type, event.subject);
+    if (notAfter !== undefined) found = await this.#createdBy(found, notAfter);
+    for (const id of found) {
+      await this.#forget(id);
+      removed.add(id);
+    }
+    event.sessions = [...removed];
+    if (!event.sessions.length) return;
+    event.ended = true;
+    try {
+      await this.#o.onEndSessions(event.sessions, event);
+    } catch {
+      // The library's removals are done; the application's own store is the application's to fix.
+      this.#o.log.error('ssf: onEndSessions threw; the sessions were removed from the index and the SET is acknowledged');
+      event.ended = false;
+    }
+    removed.clear();
+  }
+
+  /** The ids, of those given, whose session was created at or before `iat` (seconds), or of unknown age. */
+  async #createdBy(ids: string[], iat: number): Promise<string[]> {
+    const since = this.#index.trackedSince?.bind(this.#index);
+    if (!since) return ids;
+    const out: string[] = [];
+    for (const id of ids) {
+      const at = await since(id);
+      if (at === undefined || Math.floor(at / 1000) <= iat) out.push(id);
+    }
+    return out;
+  }
+
+  /**
+   * A handler's failure is the APPLICATION's, not the SET's: it is logged, the other handlers still run,
+   * and the SET is still acknowledged. Reporting it in setErrs would tell the transmitter a valid SET was
+   * invalid, and the transmitter drops what it is told is invalid.
+   */
+  async #runHandlers(event: SignalEvent): Promise<void> {
+    for (const h of [...(this.#handlers.get(event.type) ?? []), ...(this.#handlers.get('*') ?? [])]) {
+      try {
+        await h(event);
+      } catch (err) {
+        this.#o.log.error(`ssf: a handler for ${event.type} threw (SET ${event.jti} is still acknowledged): ${(err as Error).message}`);
       }
     }
   }

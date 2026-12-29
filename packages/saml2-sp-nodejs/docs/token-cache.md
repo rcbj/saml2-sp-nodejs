@@ -17,6 +17,7 @@ Both stores work with nothing configured and need no external service, account, 
 | Ending sessions also on `credential-change`, `token-claims-change`, `identifier-changed` | **off** | `endOn: EXTENDED_ENDING_EVENTS` |
 | Redaction of key providers, indexes, stores and the resolved configuration's private keys in `util.inspect`, `JSON.stringify` and `String()` (the configuration's members stay enumerable, so `{ ...config }` is as before) | **on** | none needed |
 | Encrypted entries in a shared store (`StoreSessionIndex`) | **off**: entries are stored as fields, keys still hashed, one warning | `cacheKeyProvider` |
+| A shared replay cache also read and written under the earlier raw key, for a rolling upgrade | **on** | `legacyReplayKeys: false` on `ServiceProvider` |
 | Replay-cache slot keys under a shared HMAC key | **off**: SHA-256 of the assertion ID, which needs nothing shared | `cacheKeyProvider` on `ServiceProvider` |
 
 ## The session index
@@ -63,7 +64,9 @@ An application's own `SessionIndex` (the interface with `add`, `remove`, `byPers
 
 ## Revocation on Shared Signals
 
-**A SET is acknowledged only once it has been applied.** If a lookup or a removal fails (a store error, `CacheKeyUnavailableError`, a row under a kid this process does not hold), the receiver neither acknowledges the SET nor reports it in `setErrs` (which a transmitter drops), so it is delivered again, and a process that can apply it will. Only a SET that fails verification is reported. A redelivery of a SET already applied is acknowledged and not applied again (the receiver remembers the last 10,000 jtis). Only CAEP `session-revoked` is narrowed by the IdP session a complex subject names; every other event names all of the person's sessions.
+**A SET is acknowledged only once it has been applied.** For each event the receiver first removes the sessions it names from the index, then calls `onEndSessions` with them. If a lookup or a removal fails (a store error, `CacheKeyUnavailableError`, a row under a kid this process does not hold), the receiver neither acknowledges the SET nor reports it in `setErrs` (which a transmitter drops), so it is delivered again, and a process that can apply it will. That lasts `retryWindowMs` (default 15 minutes) from the first failure, however many times it is delivered. After it, the SET is reported in `setErrs` and its events go on a retry list in memory (`retryListSize`, default 10,000; when it is full the oldest is dropped, and that is logged). The list is applied again at the start of every later poll, and an event leaves it once applied. An event applied from the list removes only sessions created at or before the SET's `iat`, so a later sign-in is never ended by an old event. Each SET refused this way is logged once, with fixed text. `retryListLength` says how many events are waiting, and `now` replaces the clock.
+
+**A failing `onEndSessions` is the application's.** The sessions are already out of the index by then, so the receiver logs it once, with fixed text, and acknowledges the SET. Only a SET that fails verification is reported. A redelivery of a SET already applied is acknowledged and not applied again (the receiver remembers the last 10,000 jtis). Only CAEP `session-revoked` is narrowed by the IdP session a complex subject names; every other event names all of the person's sessions.
 
 With a receiver configured, these events end the sessions they name, through the index, so every process sharing it sees the removal. The default list, `DEFAULT_ENDING_EVENTS`, is unchanged:
 
@@ -99,9 +102,11 @@ const sp = await ServiceProvider.fromFile('saml.json', {}, { replayCache: myRedi
 
 Every process sharing a replay cache must use the same `cacheKeyProvider`, or none.
 
+**`legacyReplayKeys`** (default on): an application `replayCache` is also checked and recorded under `"<IdP entityID> <assertion ID>"` as it is, after the hashed slots, which is how processes of earlier versions key it. A replay is then caught during a rolling upgrade whichever process saw the assertion first. Set it `false` once every process sharing the cache runs this version, and the cache holds hashes only. The default `MemoryReplayCache` is never shared, and ignores it.
+
 ## Upgrading
 
-The slot keys changed. A persistent shared `sessionIndex` of the application's own is unaffected (it is the application's). A shared replay cache sees new keys: an assertion accepted just before the upgrade, and still within its validity (minutes), is not recognised by a process running the new version. Upgrade every process together, or wait out the assertion lifetime.
+A persistent shared `sessionIndex` of the application's own is unaffected (it is the application's). A shared replay cache is read under the earlier keys too while `legacyReplayKeys` is on (the default), so processes can be upgraded one at a time; turn it off once all of them are.
 
 ## Wiping and dumps
 
