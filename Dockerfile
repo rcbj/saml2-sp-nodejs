@@ -5,7 +5,7 @@
 # The demo app's image, and a test stage that is not part of it.
 # `docker build --target test .` runs the unit suite. `docker build .` does not: the test stage is a
 # sibling of the demo stage. The library is compiled in the build stage. The demo stage holds what runs
-# (the compiled library, its runtime dependencies xml-crypto, @xmldom/xmldom and iya-pep, and the demo,
+# (the compiled library, its runtime dependencies xml-crypto, xml-encryption, jose, @xmldom/xmldom and iya-pep, and the demo,
 # whose server.ts Node runs as it is)
 # plus the library sources and scripts/configure-iya-sts.ts, so that script runs inside this image.
 # The iya-sts listener CA trust chain IS in the image: idpCa's file, demo/generated/idp-ca.pem, which

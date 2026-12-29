@@ -1,9 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 //
-// The XML Signature methods this library verifies, registered on each xml-crypto SignedXml in place of
-// xml-crypto's own. Every method checks that the configured certificate's key is of its kind before any
-// cryptography, so an RSA method is never run with an EC key and the other way round.
+// The XML Signature methods this library verifies and signs with, registered on each xml-crypto SignedXml
+// in place of xml-crypto's own list. Every method checks that the configured certificate's key is of its
+// kind before any cryptography, so an RSA method is never run with an EC key and the other way round.
+// That check, and the lists of what is accepted, are this file's; the cryptography is a provider's, by
+// the algorithm table (src/crypto/algorithms.ts): xml-crypto's own RsaSha256, RsaSha512, Sha256 and
+// Sha512 (src/crypto/standard-xmldsig.ts), and this library's node:crypto code for the rest
+// (src/crypto/iya-xmldsig.ts).
 //
 // - rsa-sha256/384/512 (RFC 9231): RSASSA-PKCS1-v1_5, an RSA key of 2048 bits or more.
 // - ecdsa-sha256/384/512 (RFC 9231, XML Signature 1.1 section 6.4.3): SignatureValue is the raw r || s, each
@@ -13,9 +17,13 @@
 //   the canonical SignedInfo, the key from an X.509 certificate whose subjectPublicKeyInfo is the
 //   signing key (RFC 9881, RFC 9909). Needs Node.js 24.8 or later (OpenSSL 3.5).
 //
-// Node.js's own node:crypto does all of it; no other dependency.
+// The registries handed to xml-crypto are built once, when this module loads, and never change.
 
-import { createHash, createPrivateKey, createPublicKey, KeyObject, sign, verify, X509Certificate, type KeyLike } from 'node:crypto';
+import { createPrivateKey, createPublicKey, KeyObject, X509Certificate, type KeyLike } from 'node:crypto';
+import { providerOf } from './crypto/algorithms.ts';
+import { iyaXmlSignature } from './crypto/iya-xmldsig.ts';
+import type { XmlSignatureProvider } from './crypto/providers.ts';
+import { standardXmlSignature } from './crypto/standard-xmldsig.ts';
 
 type Kind =
   | { kind: 'rsa'; hash: string }
@@ -48,6 +56,10 @@ export const DIGEST_METHODS: Record<string, string> = {
 
 const EC_FIELD: Record<string, number> = { prime256v1: 32, secp384r1: 48, secp521r1: 66 };
 
+const PROVIDERS: Readonly<Record<'standard' | 'iya', XmlSignatureProvider>> = Object.freeze({ standard: standardXmlSignature, iya: iyaXmlSignature });
+const signer = (uri: string): XmlSignatureProvider => PROVIDERS[providerOf('xmldsig', uri)];
+const digester = (uri: string): XmlSignatureProvider => PROVIDERS[providerOf('xmldsig-digest', uri)];
+
 /** The SignatureMethod URIs this library verifies. */
 export const SIGNATURE_METHODS: readonly string[] = Object.freeze(Object.keys(METHODS));
 
@@ -65,36 +77,25 @@ export function verifySignatureValue(uri: string, material: string | Buffer, key
   if (!method) throw new Error(`the signature method ${uri} is not supported`);
   const keyObject = publicKeyOf(key);
   const data = Buffer.isBuffer(material) ? material : Buffer.from(material, 'utf8');
-  const signature = Buffer.from(signatureValue.replace(/\s+/g, ''), 'base64');
   const type = keyObject.asymmetricKeyType;
   switch (method.kind) {
     case 'rsa': {
       if (type !== 'rsa') throw new Error(`the certificate's key is ${type}, and the signature method is RSA`);
       const bits = keyObject.asymmetricKeyDetails?.modulusLength ?? 0;
       if (bits < 2048) throw new Error(`the certificate's RSA key is ${bits} bits; at least 2048 are required`);
-      return verify(method.hash, data, keyObject, signature);
+      break;
     }
     case 'ecdsa': {
       if (type !== 'ec') throw new Error(`the certificate's key is ${type}, and the signature method is ECDSA`);
       const curve = keyObject.asymmetricKeyDetails?.namedCurve ?? '';
-      const field = EC_FIELD[curve];
-      if (!field) throw new Error(`the certificate's key is on ${curve || 'an unnamed curve'}; P-256, P-384 or P-521 is required`);
-      // Raw r || s is what XML Signature 1.1 specifies; a DER value is read as well.
-      if (signature.length === 2 * field) return verify(method.hash, data, { key: keyObject, dsaEncoding: 'ieee-p1363' }, signature);
-      if (signature[0] !== 0x30) return false;
-      try {
-        return verify(method.hash, data, { key: keyObject, dsaEncoding: 'der' }, signature);
-      } catch {
-        return false;
-      }
+      if (!EC_FIELD[curve]) throw new Error(`the certificate's key is on ${curve || 'an unnamed curve'}; P-256, P-384 or P-521 is required`);
+      break;
     }
-    case 'pq': {
+    case 'pq':
       if (type !== method.type) throw new Error(`the certificate's key is ${type}, and the signature method is ${method.type}`);
-      if (signature.length !== method.size) return false;
-      // Pure ML-DSA / SLH-DSA, empty context: no SignatureContext element is read.
-      return verify(null, data, keyObject, signature);
-    }
+      break;
   }
+  return signer(uri).verify(uri, data, keyObject, signatureValue);
 }
 
 /** A verify-only xml-crypto signature algorithm for one method URI. */
@@ -108,13 +109,9 @@ class VerifyOnly {
 
 class Digest {
   readonly #uri: string;
-  readonly #hash: string;
-  constructor(uri: string, hash: string) {
-    this.#uri = uri;
-    this.#hash = hash;
-  }
+  constructor(uri: string) { this.#uri = uri; }
   getAlgorithmName = (): string => this.#uri;
-  getHash = (xml: string): string => createHash(this.#hash).update(xml, 'utf8').digest('base64');
+  getHash = (xml: string): string => digester(this.#uri).digest(this.#uri, xml);
 }
 
 interface Registry {
@@ -128,8 +125,8 @@ interface Registry {
  */
 export function useVerificationAlgorithms(sig: object): void {
   const registry = sig as unknown as Registry;
-  registry.SignatureAlgorithms = Object.fromEntries(SIGNATURE_METHODS.map((uri) => [uri, class { constructor() { return new VerifyOnly(uri); } }]));
-  registry.HashAlgorithms = Object.fromEntries(Object.entries(DIGEST_METHODS).map(([uri, hash]) => [uri, class { constructor() { return new Digest(uri, hash); } }]));
+  registry.SignatureAlgorithms = VERIFY_METHODS;
+  registry.HashAlgorithms = DIGEST_REGISTRY;
 }
 
 /**
@@ -180,9 +177,7 @@ export function digestMethodFor(signatureMethod: string): string {
 export function signatureValue(uri: string, data: Buffer, key: KeyObject): string {
   const method = METHODS[uri];
   if (!method) throw new Error(`the signature method ${uri} is not supported`);
-  if (method.kind === 'rsa') return sign(method.hash, data, key).toString('base64');
-  if (method.kind === 'ecdsa') return sign(method.hash, data, { key, dsaEncoding: 'ieee-p1363' }).toString('base64');
-  return sign(null, data, key).toString('base64');
+  return signer(uri).sign(uri, data, key);
 }
 
 /** A sign-and-verify xml-crypto signature algorithm for one method URI, with this module's rules. */
@@ -197,6 +192,12 @@ class SignWith {
 /** Gives an xml-crypto SignedXml that signs exactly this module's methods and digests. */
 export function useSigningAlgorithms(sig: object): void {
   const registry = sig as unknown as Registry;
-  registry.SignatureAlgorithms = Object.fromEntries(SIGNATURE_METHODS.map((uri) => [uri, class { constructor() { return new SignWith(uri); } }]));
-  registry.HashAlgorithms = Object.fromEntries(Object.entries(DIGEST_METHODS).map(([uri, hash]) => [uri, class { constructor() { return new Digest(uri, hash); } }]));
+  registry.SignatureAlgorithms = SIGN_METHODS;
+  registry.HashAlgorithms = DIGEST_REGISTRY;
 }
+
+// The registries, built once. xml-crypto only reads them (`new registry[uri]()`), so every SignedXml of
+// every request shares the same frozen objects.
+const VERIFY_METHODS = Object.freeze(Object.fromEntries(SIGNATURE_METHODS.map((uri) => [uri, class { constructor() { return new VerifyOnly(uri); } }])));
+const SIGN_METHODS = Object.freeze(Object.fromEntries(SIGNATURE_METHODS.map((uri) => [uri, class { constructor() { return new SignWith(uri); } }])));
+const DIGEST_REGISTRY = Object.freeze(Object.fromEntries(Object.keys(DIGEST_METHODS).map((uri) => [uri, class { constructor() { return new Digest(uri); } }])));
