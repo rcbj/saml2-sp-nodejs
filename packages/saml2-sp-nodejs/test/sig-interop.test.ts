@@ -126,7 +126,7 @@ describe('iya-sts signature interop vectors (JWS)', () => {
         if (seg.length % 4) return seg;
       }
     };
-    for (const name of ['ES256', 'RS256', 'ES256K', 'SLH-DSA-SHA2-128s']) {
+    for (const name of ['ES256', 'EdDSA-ed25519', 'ES256K', 'SLH-DSA-SHA2-128s']) {
       const v = vectors.find((x) => x.file.endsWith(`/${name}.json`))!;
       const [h, p, s] = v.token.split('.') as [string, string, string];
       assert.ok(s.length % 4, `${name}'s signature has unused bits`);
