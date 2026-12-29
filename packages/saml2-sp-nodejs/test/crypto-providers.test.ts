@@ -350,6 +350,36 @@ describe('XML Encryption structure, on both routes', () => {
     refused(handMade('aes128-cbc', `<xenc:EncryptionMethod Algorithm="${XENC_NS}rsa-oaep-mgf1p">${mgf}</xenc:EncryptionMethod>`, oaep), key, true);
   });
 
+  it('refuses an OAEPparams, CipherValue, KeyInfo or CipherData in another namespace, or twice, on both routes', () => {
+    const oaep = (cek: Buffer) => publicEncrypt({ key: pub, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha1' }, cek);
+    const params = '<xenc:OAEPparams></xenc:OAEPparams>';
+    const method = (inner: string) => `<xenc:EncryptionMethod Algorithm="${XENC_NS}rsa-oaep-mgf1p">${inner}</xenc:EncryptionMethod>`;
+    const keyData = '<xenc:CipherData><xenc:CipherValue>';
+    const foreignKeyInfo = '<f:KeyInfo xmlns:f="urn:x"/>';
+    const foreignCipherData = '<f:CipherData xmlns:f="urn:x"><f:CipherValue>AAAA</f:CipherValue></f:CipherData>';
+    for (const content of ['aes128-gcm', 'aes128-cbc'] as const) {
+      // The same message with an empty OAEPparams (the empty label) decrypts, so each refusal below is the decoy's.
+      const good = handMade(content, method(params), oaep);
+      assert.equal(decryptElement(el(good), key, { allowCbc: true }), PLAIN, content);
+      const variants: Record<string, string> = {
+        'a foreign OAEPparams before the real one': handMade(content, method(`<f:OAEPparams xmlns:f="urn:x">AAAA</f:OAEPparams>${params}`), oaep),
+        'two OAEPparams': handMade(content, method(params + params), oaep),
+        // The first CipherData in the document is the EncryptedKey's.
+        'a foreign CipherValue in the key\'s CipherData': good.replace(keyData, '<xenc:CipherData><f:CipherValue xmlns:f="urn:x">AAAA</f:CipherValue><xenc:CipherValue>'),
+        'two CipherValues in the key\'s CipherData': good.replace(keyData, '<xenc:CipherData><xenc:CipherValue>AAAA</xenc:CipherValue><xenc:CipherValue>'),
+        'a foreign KeyInfo in the EncryptedKey': good.replace('</xenc:EncryptionMethod>', `</xenc:EncryptionMethod>${foreignKeyInfo}`),
+        'a foreign CipherData in the EncryptedKey': good.replace(keyData, `${foreignCipherData}${keyData}`),
+        'a foreign KeyInfo in the EncryptedData': good.replace('<ds:KeyInfo>', `${foreignKeyInfo}<ds:KeyInfo>`),
+        'a foreign CipherData in the EncryptedData': good.replace('</ds:KeyInfo>', `</ds:KeyInfo>${foreignCipherData}`),
+      };
+      for (const [what, xml] of Object.entries(variants)) {
+        assert.notEqual(xml, good, what);
+        assert.throws(() => decryptElement(el(xml), key, { allowCbc: true }),
+          (err: unknown) => err instanceof SamlError && err.code === 'decryption' && err.message === DECRYPTION_FAILED, `${content}: ${what}`);
+      }
+    }
+  });
+
   it('gets xml-encryption\'s answer before its decrypt() returns, for a plaintext and for an error', () => {
     const pem = key1p.export({ type: 'pkcs8', format: 'pem' }).toString();
     assert.equal(decryptNow(v1p.encrypted_xml, pem), v1p.plaintext_xml);
