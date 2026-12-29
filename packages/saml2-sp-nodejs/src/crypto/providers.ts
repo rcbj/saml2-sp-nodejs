@@ -47,6 +47,8 @@ export interface XmlDecryption {
   /** The content cipher's key length in octets. */
   cipherKeyLength: number;
   allowCbc: boolean;
+  /** What src/encryption.ts read and validated from the EncryptedKey, for a provider that rebuilds it. */
+  rebuilt: { digest?: string; mgf?: string; oaepParams?: Buffer; keyCipherValue: Buffer };
 }
 
 export interface XmlDecryptionProvider {

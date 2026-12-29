@@ -10,7 +10,7 @@
 //                             (hmac-sha256/384/512) whose output is the content key itself.
 //   RSA-OAEP                  with the SHA-384 message digest (any MGF1 hash), or with AES-192 content:
 //                             RFC 8017 decoding over the raw RSA result.
-//   AES-192-GCM, AES-192-CBC  and the content of everything above, AES-GCM and AES-CBC at every size.
+//   AES-192-GCM, AES-CBC      and the content of everything above, AES-GCM and AES-CBC at every size.
 //
 // What is accepted (key types, the ECDH-ES and ML-KEM structure, AES-CBC only with allowCbc, the digest
 // and MGF lists) is decided by src/encryption.ts before this is called, and every throw becomes its one

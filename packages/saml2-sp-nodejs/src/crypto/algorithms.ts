@@ -5,7 +5,7 @@
 //
 //   standard  a maintained library does the cryptography: jose (JWS on a Security Event Token),
 //             xml-crypto (XML Signature methods and digests it ships), xml-encryption (RSA-OAEP key
-//             transport and the AES content ciphers it ships).
+//             transport and AES-128/256-GCM content).
 //   iya       this library's own node:crypto code (src/crypto/iya-*.ts), kept for what no released
 //             version of those libraries supports yet: post-quantum and composite signatures, the draft
 //             ML-KEM key transport, and a few classic gaps.
@@ -55,6 +55,7 @@ const XE_ECDH = 'an xml-encryption release (after 6.0.2) supporting xmlenc11 ECD
 const XE_MLKEM = 'an xml-encryption release supporting the ML-KEM URIs and HKDF, after draft-eastlake-rfc9231bis-xmlsec-uris is final';
 const XE_SHA384 = 'an xml-encryption release (after 6.0.2) reading the sha384 OAEP DigestMethod';
 const XE_AES192 = 'an xml-encryption release (after 6.0.2) supporting AES-192';
+const XE_CBC = 'an xml-encryption release (after 6.0.2) that decrypts AES-CBC with its insecure-algorithm refusal still on (today one switch also admits RSA PKCS#1 v1.5)';
 
 const row = (family: Family, id: string, library: AlgorithmRow['library'], awaiting?: string): AlgorithmRow =>
   Object.freeze(awaiting === undefined ? { family, id, provider: 'standard', library } : { family, id, provider: 'iya', library, awaiting });
@@ -123,9 +124,9 @@ export const ALGORITHMS: readonly AlgorithmRow[] = Object.freeze([
   row('xmlenc-content', `${XENC11}aes128-gcm`, 'xml-encryption'),
   row('xmlenc-content', `${XENC11}aes192-gcm`, 'xml-encryption', XE_AES192),
   row('xmlenc-content', `${XENC11}aes256-gcm`, 'xml-encryption'),
-  row('xmlenc-content', `${XENC}aes128-cbc`, 'xml-encryption'),
+  row('xmlenc-content', `${XENC}aes128-cbc`, 'xml-encryption', XE_CBC),
   row('xmlenc-content', `${XENC}aes192-cbc`, 'xml-encryption', XE_AES192),
-  row('xmlenc-content', `${XENC}aes256-cbc`, 'xml-encryption'),
+  row('xmlenc-content', `${XENC}aes256-cbc`, 'xml-encryption', XE_CBC),
 ]);
 
 const ROUTES: ReadonlyMap<string, Provider> = new Map(ALGORITHMS.map((r) => [`${r.family} ${r.id}`, r.provider]));

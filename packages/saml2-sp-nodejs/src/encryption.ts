@@ -22,14 +22,14 @@
 //
 // What is accepted is decided here. The cryptography is a provider's, by the algorithm table
 // (src/crypto/algorithms.ts): xml-encryption (src/crypto/standard-xmlenc.ts) when the key transport, its
-// OAEP digest and the content cipher all have a standard row (RSA-OAEP with AES-128/256), and this
+// OAEP digest and the content cipher all have a standard row (RSA-OAEP with AES-128/256-GCM), and this
 // library's own node:crypto code (src/crypto/iya-xmlenc.ts) otherwise: ECDH-ES, ML-KEM, the SHA-384 OAEP
 // digest and AES-192.
 
 import type { KeyObject } from 'node:crypto';
 import { providerOf } from './crypto/algorithms.ts';
 import { iyaXmlDecryption } from './crypto/iya-xmlenc.ts';
-import type { XmlDecryptionProvider } from './crypto/providers.ts';
+import type { XmlDecryption, XmlDecryptionProvider } from './crypto/providers.ts';
 import { standardXmlDecryption } from './crypto/standard-xmlenc.ts';
 import { SamlError } from './errors.ts';
 import { NS, attr, child, descendants, is, text } from './xml.ts';
@@ -128,25 +128,63 @@ function b64(el: Element | undefined): Buffer {
 }
 
 const SHA1 = 'http://www.w3.org/2000/09/xmldsig#sha1';
+
+/**
+ * Refuses an element whose children include one of these local names in another namespace, or one of
+ * them twice: a reader that matches by local name, or takes the first match, then reads what was checked.
+ */
+function oneOfEach(el: Element, expected: Readonly<Record<string, string>>, what: string): void {
+  const seen = new Set<string>();
+  for (let n = el.firstChild; n; n = n.nextSibling) {
+    if (n.nodeType !== 1) continue;
+    const c = n as Element;
+    const ns = Object.hasOwn(expected, c.localName) ? expected[c.localName] : undefined;
+    if (ns === undefined) continue;
+    if (c.namespaceURI !== ns) refuse(`${what} has a ${c.localName} in the namespace ${c.namespaceURI ?? '(none)'}`);
+    if (seen.has(c.localName)) refuse(`${what} has more than one ${c.localName}`);
+    seen.add(c.localName);
+  }
+}
+
+const DATA_CHILDREN = Object.freeze({ EncryptionMethod: NS.xenc, KeyInfo: NS.ds, CipherData: NS.xenc });
+const KEY_CHILDREN = Object.freeze({ EncryptionMethod: NS.xenc, KeyInfo: NS.ds, CipherData: NS.xenc });
+const METHOD_CHILDREN = Object.freeze({ DigestMethod: NS.ds, MGF: NS.xenc11, OAEPparams: NS.xenc, KeySize: NS.xenc });
+const CIPHER_DATA_CHILDREN = Object.freeze({ CipherValue: NS.xenc, CipherReference: NS.xenc });
+
+/** The CipherValue of an EncryptedData or EncryptedKey, after its structure is checked. */
+function cipherValueOf(el: Element, what: string): Buffer {
+  const cipherData = child(el, NS.xenc, 'CipherData');
+  if (cipherData) oneOfEach(cipherData, CIPHER_DATA_CHILDREN, `${what}'s CipherData`);
+  return b64(cipherData ? child(cipherData, NS.xenc, 'CipherValue') : undefined);
+}
 const PROVIDERS: Readonly<Record<'standard' | 'iya', XmlDecryptionProvider>> = Object.freeze({ standard: standardXmlDecryption, iya: iyaXmlDecryption });
 
 /**
  * Checks one EncryptedKey against the key and the lists above, as before any cryptography, and returns
  * the provider that runs it: the standard one only when every algorithm involved has a standard row.
  */
-function route(method: Element | undefined, alg: string, key: KeyObject, contentAlgorithm: string): XmlDecryptionProvider {
+function route(
+  encryptedKey: Element, method: Element | undefined, alg: string, key: KeyObject, contentAlgorithm: string, rebuilt: XmlDecryption['rebuilt'],
+): XmlDecryptionProvider {
   const type = key.asymmetricKeyType ?? '';
+  oneOfEach(encryptedKey, KEY_CHILDREN, 'the EncryptedKey');
+  if (method) oneOfEach(method, METHOD_CHILDREN, 'the EncryptedKey\'s EncryptionMethod');
+  rebuilt.keyCipherValue = cipherValueOf(encryptedKey, 'the EncryptedKey');
   const routes = [providerOf('xmlenc-content', contentAlgorithm)];
   if (alg === RSA_OAEP_MGF1P || alg === RSA_OAEP) {
     if (type !== 'rsa') refuse(`${alg} needs an RSA key`);
     const digestMethod = child(method!, NS.ds, 'DigestMethod');
-    const digestAlg = digestMethod ? attr(digestMethod, 'Algorithm') : undefined;
+    const digestAlg = digestMethod ? attr(digestMethod, 'Algorithm') || undefined : undefined;
     if (digestAlg && !DIGESTS[digestAlg]) refuse(`the OAEP digest ${digestAlg} is not supported`);
-    if (alg === RSA_OAEP) {
-      const mgfEl = child(method!, NS.xenc11, 'MGF');
-      const mgfAlg = mgfEl ? attr(mgfEl, 'Algorithm') : undefined;
-      if (mgfAlg && !MGFS[mgfAlg]) refuse(`the OAEP mask generation function ${mgfAlg} is not supported`);
-    }
+    const mgfEl = child(method!, NS.xenc11, 'MGF');
+    // rsa-oaep-mgf1p fixes MGF1 to SHA-1: an MGF beside it is refused (XML Encryption 1.1 section 5.5.2).
+    if (mgfEl && alg === RSA_OAEP_MGF1P) refuse(`an MGF is not allowed with ${alg}`);
+    const mgfAlg = mgfEl ? attr(mgfEl, 'Algorithm') || undefined : undefined;
+    if (mgfAlg && !MGFS[mgfAlg]) refuse(`the OAEP mask generation function ${mgfAlg} is not supported`);
+    const params = child(method!, NS.xenc, 'OAEPparams');
+    rebuilt.digest = digestAlg;
+    rebuilt.mgf = mgfAlg;
+    rebuilt.oaepParams = params ? b64(params) : undefined;
     routes.push(providerOf('xmlenc-key', alg), providerOf('xmlenc-oaep-digest', digestAlg ?? SHA1));
   } else if (KEY_WRAP[alg]) {
     if (type !== 'ec') refuse('ECDH-ES needs an EC key');
@@ -170,14 +208,14 @@ export function decryptElement(encrypted: Element, key: KeyObject, options: Decr
   try {
     const data = is(encrypted, NS.xenc, 'EncryptedData') ? encrypted : child(encrypted, NS.xenc, 'EncryptedData');
     if (!data) refuse(`<${encrypted.localName}> has no EncryptedData`);
+    oneOfEach(data, DATA_CHILDREN, 'the EncryptedData');
     const method = child(data, NS.xenc, 'EncryptionMethod');
     const uri = method ? attr(method, 'Algorithm') ?? '' : '';
     const gcm = GCM[uri];
     const cbc = CBC[uri];
     if (cbc && !options.allowCbc) refuse(`the content is encrypted with ${uri}, and AES-CBC is accepted only with allowCbc`);
     const cipher = gcm ?? cbc ?? refuse(`the content is encrypted with ${uri || '(none)'}, which is not supported`);
-    const cipherData = child(data, NS.xenc, 'CipherData');
-    const bytes = b64(cipherData ? child(cipherData, NS.xenc, 'CipherValue') : undefined);
+    const bytes = cipherValueOf(data, 'the EncryptedData');
     if (gcm && bytes.length < 12 + 16) refuse('the ciphertext is too short');
     if (cbc && (bytes.length < 32 || bytes.length % 16)) refuse('the ciphertext is not a whole number of blocks');
     // The first EncryptedKey made for this key's type that opens, wherever it is: inside the
@@ -187,10 +225,11 @@ export function decryptElement(encrypted: Element, key: KeyObject, options: Decr
       const keyMethod = child(encryptedKey, NS.xenc, 'EncryptionMethod');
       const keyAlgorithm = keyMethod ? attr(keyMethod, 'Algorithm') ?? '' : '';
       try {
-        const provider = route(keyMethod, keyAlgorithm, key, uri);
+        const rebuilt: XmlDecryption['rebuilt'] = { keyCipherValue: Buffer.alloc(0) };
+        const provider = route(encryptedKey, keyMethod, keyAlgorithm, key, uri, rebuilt);
         return provider.decrypt({
           encryptedKey, keyMethod: keyMethod!, keyAlgorithm, contentAlgorithm: uri, cipherValue: bytes,
-          cipherKeyLength: cipher.keyLength, allowCbc: !!options.allowCbc,
+          cipherKeyLength: cipher.keyLength, allowCbc: !!options.allowCbc, rebuilt,
         }, key);
       } catch (err) {
         reasons.push(err instanceof Error ? err.message : String(err));

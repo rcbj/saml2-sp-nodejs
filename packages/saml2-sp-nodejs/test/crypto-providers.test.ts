@@ -11,7 +11,7 @@
 //                      barrier, each answering exactly what it answers alone
 
 import assert from 'node:assert/strict';
-import { createPrivateKey } from 'node:crypto';
+import { createCipheriv, createPrivateKey, createPublicKey, constants, publicEncrypt, randomBytes, type KeyObject } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { describe, it } from 'node:test';
@@ -24,6 +24,7 @@ import { verifySigned } from '../src/signature.ts';
 import { SUPPORTED_JWS_ALGS, verifyCompactJws, type Jwk } from '../src/ssf/jws.ts';
 import { DIGEST_METHODS, SIGNATURE_METHODS } from '../src/xml-algorithms.ts';
 import { parseXml, pemBody } from '../src/xml.ts';
+import { decryptNow } from '../src/crypto/standard-xmlenc.ts';
 
 const MORE = 'http://www.w3.org/2001/04/xmldsig-more#';
 const PQ = 'http://www.w3.org/2026/08/xmldsig-more#';
@@ -65,7 +66,9 @@ const IYA_ROWS: readonly (readonly [Family, string, string])[] = [
   ['xmlenc-key', `${PQ}ml-kem-1024`, 'xml-encryption'],
   ['xmlenc-oaep-digest', `${MORE}sha384`, 'xml-encryption'],
   ['xmlenc-content', `${XENC11}aes192-gcm`, 'xml-encryption'],
+  ['xmlenc-content', `${XENC}aes128-cbc`, 'xml-encryption'],
   ['xmlenc-content', `${XENC}aes192-cbc`, 'xml-encryption'],
+  ['xmlenc-content', `${XENC}aes256-cbc`, 'xml-encryption'],
 ];
 
 /** The released versions the standard rows were proven with (the brief's floor, with their advisories fixed). */
@@ -161,7 +164,14 @@ function xmlCheck(file: string, route: Check['route']): Check[] {
   const v = read(`sig-interop/xml/${file}.json`) as XmlVector;
   const tampered = read(`sig-interop/xml/${file}--tampered.json`) as XmlVector;
   return [
-    { name: `XML ${file}`, route, run: async () => check(v)! },
+    {
+      name: `XML ${file}`, route, run: async () => {
+        await tick();
+        const signed = check(v)!;
+        await tick();
+        return signed;
+      },
+    },
     {
       name: `XML ${file} tampered`, route, run: async () => {
         assert.throws(() => check(tampered), (err: unknown) => err instanceof SamlError && err.code === 'signature');
@@ -177,7 +187,16 @@ function encCheck(file: string, route: Check['route']): Check[] {
   const root = () => new DOMParser().parseFromString(v.encrypted_xml, 'text/xml').documentElement as unknown as Element;
   const tampered = v.encrypted_xml.replace(/(<xenc:EncryptedData[\s\S]*?<xenc:CipherValue>)([A-Za-z0-9+/])/, (_m, head: string, c: string) => `${head}${c === 'A' ? 'B' : 'A'}`);
   return [
-    { name: `XML Encryption ${file}`, route, run: async () => decryptElement(root(), key) },
+    {
+      name: `XML Encryption ${file}`, route, run: async () => {
+        // A turn between parsing and decrypting, and after it, so decryptions interleave with the rest.
+        const el = root();
+        await tick();
+        const plain = decryptElement(el, key);
+        await tick();
+        return plain;
+      },
+    },
     {
       name: `XML Encryption ${file} altered`, route, run: async () => {
         assert.throws(() => decryptElement(new DOMParser().parseFromString(tampered, 'text/xml').documentElement as unknown as Element, key),
@@ -187,6 +206,8 @@ function encCheck(file: string, route: Check['route']): Check[] {
     },
   ];
 }
+
+const tick = () => new Promise<void>((r) => setImmediate(r));
 
 /** Resolves every waiter at once, so the tasks behind it start in the same turn. */
 function barrier(): { wait: () => Promise<void>; open: () => void } {
@@ -237,5 +258,83 @@ describe('both providers at once', () => {
       gate.open();
       for (const [name, answer] of await Promise.all(tasks)) assert.equal(answer, alone.get(name), `${name}, round ${round}`);
     }
+  });
+});
+
+const XENC_NS = 'http://www.w3.org/2001/04/xmlenc#';
+const DS_NS = 'http://www.w3.org/2000/09/xmldsig#';
+const PLAIN = '<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_d">decoy</saml:Assertion>';
+
+/** An EncryptedAssertion built by hand: the content key under `keyCipherValue`, `keyMethod` as written. */
+function handMade(content: 'aes128-cbc' | 'aes128-gcm', keyMethod: string, wrap: (cek: Buffer) => Buffer): string {
+  const cek = randomBytes(16);
+  let body: Buffer;
+  let uri: string;
+  if (content === 'aes128-cbc') {
+    const iv = randomBytes(16);
+    const c = createCipheriv('aes-128-cbc', cek, iv);
+    body = Buffer.concat([iv, c.update(PLAIN, 'utf8'), c.final()]);
+    uri = `${XENC_NS}aes128-cbc`;
+  } else {
+    const iv = randomBytes(12);
+    const c = createCipheriv('aes-128-gcm', cek, iv);
+    body = Buffer.concat([iv, c.update(PLAIN, 'utf8'), c.final(), c.getAuthTag()]);
+    uri = 'http://www.w3.org/2009/xmlenc11#aes128-gcm';
+  }
+  return `<saml:EncryptedAssertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"><xenc:EncryptedData xmlns:xenc="${XENC_NS}" xmlns:ds="${DS_NS}">`
+    + `<xenc:EncryptionMethod Algorithm="${uri}"/><ds:KeyInfo><xenc:EncryptedKey>${keyMethod}`
+    + `<xenc:CipherData><xenc:CipherValue>${wrap(cek).toString('base64')}</xenc:CipherValue></xenc:CipherData></xenc:EncryptedKey></ds:KeyInfo>`
+    + `<xenc:CipherData><xenc:CipherValue>${body.toString('base64')}</xenc:CipherValue></xenc:CipherData></xenc:EncryptedData></saml:EncryptedAssertion>`;
+}
+
+describe('XML Encryption structure, on both routes', () => {
+  const v = read('outbound-xmlenc/enc-rsa__aes256-gcm__rsa-oaep.json') as EncVector;
+  const v1p = read('outbound-xmlenc/enc-rsa__aes256-gcm__rsa-oaep-mgf1p.json') as EncVector;
+  const key = createPrivateKey(v.recipient_private_key_pem);
+  const key1p = createPrivateKey(v1p.recipient_private_key_pem);
+  const pub: KeyObject = createPublicKey(key);
+  const el = (xml: string) => new DOMParser().parseFromString(xml, 'text/xml').documentElement as unknown as Element;
+  const refused = (xml: string, k: KeyObject, allowCbc = false) => assert.throws(() => decryptElement(el(xml), k, { allowCbc }),
+    (err: unknown) => err instanceof SamlError && err.code === 'decryption' && err.message === DECRYPTION_FAILED);
+  const v15 = (cek: Buffer) => publicEncrypt({ key: pub, padding: constants.RSA_PKCS1_PADDING }, cek);
+  const decoy = (local: string, alg: string) => `<f:${local} xmlns:f="urn:x" Algorithm="${alg}"/>`;
+
+  it('refuses an EncryptionMethod in another namespace beside the real one, with and without AES-CBC', () => {
+    const real = `<xenc:EncryptionMethod Algorithm="${XENC_NS}rsa-oaep-mgf1p"/>`;
+    const fake = decoy('EncryptionMethod', `${XENC_NS}rsa-1_5`);
+    for (const content of ['aes128-cbc', 'aes128-gcm'] as const) {
+      refused(handMade(content, fake + real, v15), key, true);
+      refused(handMade(content, real + fake, v15), key, true);
+      refused(handMade(content, fake, v15), key, true);
+    }
+  });
+
+  it('refuses a DigestMethod or an MGF in another namespace beside the real one', () => {
+    assert.equal(decryptElement(el(v.encrypted_xml), key), v.plaintext_xml);
+    const withDigest = v.encrypted_xml.replace('<ds:DigestMethod', `${decoy('DigestMethod', 'http://www.w3.org/2000/09/xmldsig#sha1')}<ds:DigestMethod`);
+    const withMgf = v.encrypted_xml.replace('<xenc11:MGF', `${decoy('MGF', 'http://www.w3.org/2009/xmlenc11#mgf1sha1')}<xenc11:MGF`);
+    for (const xml of [withDigest, withMgf]) {
+      assert.notEqual(xml, v.encrypted_xml);
+      refused(xml, key);
+    }
+    // Two of the same, in the right namespace, are refused as well.
+    refused(v.encrypted_xml.replace('<xenc11:MGF', '<xenc11:MGF xmlns:xenc11="http://www.w3.org/2009/xmlenc11#" Algorithm="http://www.w3.org/2009/xmlenc11#mgf1sha1"/><xenc11:MGF'), key);
+  });
+
+  it('refuses an MGF beside rsa-oaep-mgf1p, on either route', () => {
+    assert.equal(decryptElement(el(v1p.encrypted_xml), key1p), v1p.plaintext_xml);
+    const mgf = '<xenc11:MGF xmlns:xenc11="http://www.w3.org/2009/xmlenc11#" Algorithm="http://www.w3.org/2009/xmlenc11#mgf1sha1"/>';
+    // Standard route (AES-256-GCM) and iya route (the same key under AES-128-CBC is built by hand with OAEP).
+    refused(v1p.encrypted_xml.replace('</xenc:EncryptionMethod><ds:KeyInfo>', `${mgf}</xenc:EncryptionMethod><ds:KeyInfo>`), key1p);
+    const oaep = (cek: Buffer) => publicEncrypt({ key: pub, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha1' }, cek);
+    const ok = handMade('aes128-cbc', `<xenc:EncryptionMethod Algorithm="${XENC_NS}rsa-oaep-mgf1p"/>`, oaep);
+    assert.equal(decryptElement(el(ok), key, { allowCbc: true }), PLAIN);
+    refused(handMade('aes128-cbc', `<xenc:EncryptionMethod Algorithm="${XENC_NS}rsa-oaep-mgf1p">${mgf}</xenc:EncryptionMethod>`, oaep), key, true);
+  });
+
+  it('gets xml-encryption\'s answer before its decrypt() returns, for a plaintext and for an error', () => {
+    const pem = key1p.export({ type: 'pkcs8', format: 'pem' }).toString();
+    assert.equal(decryptNow(v1p.encrypted_xml, pem), v1p.plaintext_xml);
+    assert.throws(() => decryptNow('<xenc:EncryptedData xmlns:xenc="http://www.w3.org/2001/04/xmlenc#"/>', pem), (err: unknown) => !/synchronously/.test(String(err)));
   });
 });
