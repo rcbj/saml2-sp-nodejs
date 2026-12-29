@@ -1,6 +1,6 @@
 {
   "name": "saml2-sp-nodejs",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Server-side SAML 2.0 service provider for Node.js: signed AuthnRequests on HTTP-Redirect or HTTP-POST, and Responses received on HTTP-POST, HTTP-Redirect or HTTP-Artifact (with SOAP artifact resolution), validated strictly. TypeScript, usable from JavaScript.",
   "homepage": "https://rcbj.github.io/saml2-sp-nodejs/",
   "repository": {
