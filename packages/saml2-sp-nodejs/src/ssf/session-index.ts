@@ -12,6 +12,7 @@
 // StoreSessionIndex when the application gives it a cacheKeyProvider. A secondary index (person,
 // email, IdP session) is a hint: every entry it names is opened and checked before it is answered.
 
+import { randomBytes } from 'node:crypto';
 import type { SamlLogin } from '../response.ts';
 import {
   DEFAULT_ABSOLUTE_LIFETIME_MS, LAST_USED_RESOLUTION_MS, RandomCacheKeyProvider, isEnvelope, lifetimesOf, openWith, pastLifetime, seal, slotKeyWith,
@@ -134,13 +135,15 @@ function describe(name: string, detail: string): Record<string | symbol, () => s
 }
 
 /**
- * One process's memory, bounded: expired sessions go first, then the oldest. Every entry is sealed
+ * One process's memory, bounded: when it is full the oldest session goes. Every entry is sealed
  * under a random key made when the index is built and never leaving it; every key is a slot key.
  * `absoluteLifetime` (default 30 days) and `idleTimeout` (default off) are checked at every read, and an
  * entry past either is deleted there. `lastUsedAt` is written back by {@link contains} at most once a minute.
  */
 export class MemorySessionIndex implements SessionIndex {
-  readonly #entries = new Map<string, { version: number; env: Envelope }>();
+  // Each slot's envelope, and beside it the names of the sets it is in: HMACs, no identifier. The Map's
+  // order is the insertion order, so the oldest is evicted in O(1) and without opening anything.
+  readonly #entries = new Map<string, { env: Envelope; sets: string[] }>();
   readonly #sets = new Map<string, Set<string>>();
   readonly #keys = new RandomCacheKeyProvider();
   readonly #max: number;
@@ -157,30 +160,33 @@ export class MemorySessionIndex implements SessionIndex {
     return slotKeyWith(this.#keys.indexKey(), localId);
   }
 
+  /** The slot's entry, opened. One whose tag does not authenticate, or that is malformed, is dropped. */
   #open(slot: string): EntryData | undefined {
     const e = this.#entries.get(slot);
     if (!e) return undefined;
-    const d = parseData(openWith(this.#keys.byId(e.env.kid), this.#ns, slot, e.env));
-    if (!d) this.#entries.delete(slot);
+    const key = this.#keys.byId(e.env.kid);
+    if (!key) return undefined; // a kid this index does not hold: a miss, never a deletion
+    const d = parseData(openWith(key, this.#ns, slot, e.env));
+    if (!d) this.#drop(slot);
     return d;
   }
 
-  #write(slot: string, d: EntryData, version: number): void {
-    this.#entries.set(slot, { version, env: seal(this.#keys.current(), this.#ns, slot, Buffer.from(JSON.stringify(d), 'utf8')) });
-  }
-
-  #link(slot: string, d: EntryData): void {
-    for (const [kind, value] of memberships(d)) {
-      const name = setName(this.#keys.indexKey(), kind, value);
+  #write(slot: string, d: EntryData): void {
+    const sets = memberships(d).map(([kind, value]) => setName(this.#keys.indexKey(), kind, value));
+    this.#entries.set(slot, { env: seal(this.#keys.current(), this.#ns, slot, Buffer.from(JSON.stringify(d), 'utf8')), sets });
+    for (const name of sets) {
       let set = this.#sets.get(name);
       if (!set) this.#sets.set(name, (set = new Set()));
       set.add(slot);
     }
   }
 
-  #unlink(slot: string, d: EntryData): void {
-    for (const [kind, value] of memberships(d)) {
-      const name = setName(this.#keys.indexKey(), kind, value);
+  /** Forgets a slot and its memberships, from the names kept beside it: nothing is decrypted. */
+  #drop(slot: string): void {
+    const e = this.#entries.get(slot);
+    if (!e) return;
+    this.#entries.delete(slot);
+    for (const name of e.sets) {
       const set = this.#sets.get(name);
       if (!set) continue;
       set.delete(slot);
@@ -188,35 +194,17 @@ export class MemorySessionIndex implements SessionIndex {
     }
   }
 
-  #drop(slot: string, d: EntryData | undefined): void {
-    this.#entries.delete(slot);
-    if (d) this.#unlink(slot, d);
-  }
-
   add(session: TrackedSession): void {
-    const now = Date.now();
-    const d = dataFrom(session, now);
+    const d = dataFrom(session, Date.now());
     const slot = this.#slot(d.localId);
-    const old = this.#open(slot);
-    if (old) this.#unlink(slot, old);
-    if (!this.#entries.has(slot) && this.#entries.size >= this.#max) {
-      // The bound is kept at the insert: expired entries first, then the oldest.
-      for (const k of [...this.#entries.keys()]) {
-        const v = this.#open(k);
-        if (v && (ended(v, now) || pastLifetime(this.#life, v.createdAt, v.lastUsedAt, now))) this.#drop(k, v);
-      }
-      while (this.#entries.size >= this.#max) {
-        const k = this.#entries.keys().next().value!;
-        this.#drop(k, this.#open(k));
-      }
-    }
-    this.#write(slot, d, (this.#entries.get(slot)?.version ?? 0) + 1);
-    this.#link(slot, d);
+    this.#drop(slot);
+    // The bound is kept at the insert: the oldest goes, O(1) each, without opening it.
+    while (this.#entries.size >= this.#max) this.#drop(this.#entries.keys().next().value!);
+    this.#write(slot, d);
   }
 
   remove(localId: string): void {
-    const slot = this.#slot(localId);
-    this.#drop(slot, this.#open(slot));
+    this.#drop(this.#slot(localId));
   }
 
   /** True while the session is tracked, has not expired and is within its lifetimes. Otherwise it is dropped. */
@@ -226,10 +214,14 @@ export class MemorySessionIndex implements SessionIndex {
     const d = this.#open(slot);
     if (!d || d.localId !== localId) return false;
     if (ended(d, now) || pastLifetime(this.#life, d.createdAt, d.lastUsedAt, now)) {
-      this.#drop(slot, d);
+      this.#drop(slot);
       return false;
     }
-    if (now - d.lastUsedAt >= LAST_USED_RESOLUTION_MS) this.#write(slot, { ...d, lastUsedAt: now }, this.#entries.get(slot)!.version + 1);
+    if (now - d.lastUsedAt >= LAST_USED_RESOLUTION_MS) {
+      // Rewritten in place: the Map keeps the slot's position, so use does not change the eviction order.
+      const sets = this.#entries.get(slot)!.sets;
+      this.#entries.set(slot, { env: seal(this.#keys.current(), this.#ns, slot, Buffer.from(JSON.stringify({ ...d, lastUsedAt: now }), 'utf8')), sets });
+    }
     return true;
   }
 
@@ -237,29 +229,24 @@ export class MemorySessionIndex implements SessionIndex {
   take(localId: string): TrackedSession | undefined {
     const slot = this.#slot(localId);
     const d = this.#open(slot);
-    this.#drop(slot, d);
+    this.#drop(slot);
     return d && d.localId === localId ? trackedOf(d) : undefined;
   }
 
   #find(kind: Kind, value: string): string[] {
     const now = Date.now();
-    const name = setName(this.#keys.indexKey(), kind, value);
-    const set = this.#sets.get(name);
+    const set = this.#sets.get(setName(this.#keys.indexKey(), kind, value));
     if (!set) return [];
     const out: string[] = [];
     for (const slot of [...set]) {
       const d = this.#open(slot);
-      if (!d || d[FIELD[kind]] !== value) {
-        set.delete(slot);
-        continue;
-      }
+      if (!d || d[FIELD[kind]] !== value) continue;
       if (ended(d, now) || pastLifetime(this.#life, d.createdAt, d.lastUsedAt, now)) {
-        this.#drop(slot, d);
+        this.#drop(slot);
         continue;
       }
       out.push(d.localId);
     }
-    if (!set.size) this.#sets.delete(name);
     return out;
   }
 
@@ -305,9 +292,14 @@ interface PlainEntry extends EntryData {
   v: 0;
 }
 
-/** An entry as a {@link SessionStore} holds it. `version` goes up by one on every write of the slot. */
+/**
+ * An entry as a {@link SessionStore} holds it. `version` is `<generation>.<count>`: a slot written
+ * into while empty gets a fresh random 128-bit generation, and each later write of it counts up within
+ * that generation. So a writer that read a version before the slot was deleted and written again can
+ * never compare-and-set over the new entry.
+ */
 export interface StoredEntry {
-  version: number;
+  version: string;
   /** An {@link Envelope}, or (no `cacheKeyProvider`) the entry's fields with `v: 0`. */
   value: Envelope | ({ v: 0 } & Record<string, unknown>);
 }
@@ -323,7 +315,7 @@ export interface SessionStore {
   get(slot: string): StoredEntry | undefined | Promise<StoredEntry | undefined>;
   set(slot: string, entry: StoredEntry): void | Promise<void>;
   delete(slot: string): void | Promise<void>;
-  compareAndSet?(slot: string, expectedVersion: number | undefined, next: StoredEntry | undefined): boolean | Promise<boolean>;
+  compareAndSet?(slot: string, expectedVersion: string | undefined, next: StoredEntry | undefined): boolean | Promise<boolean>;
   /** Adds `member` to the set `name` (a secondary index). */
   addMember(name: string, member: string): void | Promise<void>;
   removeMember(name: string, member: string): void | Promise<void>;
@@ -351,7 +343,7 @@ export class MemorySessionStore implements SessionStore {
     this.#slots.delete(slot);
   }
 
-  compareAndSet(slot: string, expectedVersion: number | undefined, next: StoredEntry | undefined): boolean {
+  compareAndSet(slot: string, expectedVersion: string | undefined, next: StoredEntry | undefined): boolean {
     if (this.#slots.get(slot)?.version !== expectedVersion) return false;
     if (next) this.#slots.set(slot, structuredClone(next));
     else this.#slots.delete(slot);
@@ -418,6 +410,17 @@ export interface StoreSessionIndexOptions extends SessionIndexOptions {
 }
 
 let warnedPlaintext = false;
+
+/** What {@link StoreSessionIndex} read from a slot; see its `#read`. */
+type Read = { version: string; d?: EntryData } | undefined;
+
+/** The version after `version`: the next count in its generation, or a fresh generation for an empty slot. */
+function nextVersion(version: string | undefined): string {
+  const dot = version?.lastIndexOf('.') ?? -1;
+  const count = dot > 0 ? Number(version!.slice(dot + 1)) : NaN;
+  if (!version || !Number.isSafeInteger(count)) return `${randomBytes(16).toString('base64url')}.1`;
+  return `${version.slice(0, dot)}.${count + 1}`;
+}
 const CAS_ATTEMPTS = 16;
 
 /**
@@ -451,14 +454,26 @@ export class StoreSessionIndex implements SessionIndex {
     return slotKeyWith(await this.#indexKey(), localId);
   }
 
-  /** The slot's entry, opened. One that does not open is deleted (if nobody rewrote it meanwhile). */
-  async #read(slot: string): Promise<{ version: number; d: EntryData } | undefined> {
+  /**
+   * The slot's entry, opened. Undefined: the slot is empty, or held an entry that is malformed or whose
+   * tag did not authenticate, which is deleted (if nobody rewrote it meanwhile). `d` undefined: a miss
+   * that keeps the entry, because it is not this process's to judge: a kid this provider does not hold
+   * (another process may already be on a newer key), or an envelope read without a provider. A provider
+   * that throws (a key-management outage) rejects the read and deletes nothing.
+   */
+  async #read(slot: string): Promise<Read> {
     const e = await this.#store.get(slot);
     if (!e) return undefined;
     let d: EntryData | undefined;
     if (this.#keys) {
-      d = isEnvelope(e.value) ? parseData(openWith(await this.#keys.byId(e.value.kid), this.#ns, slot, e.value)) : undefined;
-    } else if (!isEnvelope(e.value)) {
+      if (isEnvelope(e.value)) {
+        const key = await this.#keys.byId(e.value.kid);
+        if (!key) return { version: e.version };
+        d = parseData(openWith(key, this.#ns, slot, e.value));
+      }
+    } else if (isEnvelope(e.value)) {
+      return { version: e.version };
+    } else {
       d = parseData(Buffer.from(JSON.stringify(e.value), 'utf8'));
     }
     if (!d) {
@@ -474,7 +489,7 @@ export class StoreSessionIndex implements SessionIndex {
   }
 
   /** Writes `next` if the slot is still at `version`. Without compareAndSet: get-check-set. */
-  async #cas(slot: string, version: number | undefined, next: StoredEntry | undefined): Promise<boolean> {
+  async #cas(slot: string, version: string | undefined, next: StoredEntry | undefined): Promise<boolean> {
     if (this.#store.compareAndSet) return this.#store.compareAndSet(slot, version, next);
     const now = await this.#store.get(slot);
     if (now?.version !== version) return false;
@@ -493,7 +508,7 @@ export class StoreSessionIndex implements SessionIndex {
     for (const [kind, value] of memberships(d)) await this.#store.removeMember(setName(ik, kind, value), slot);
   }
 
-  async #dropIf(slot: string, e: { version: number; d: EntryData }): Promise<void> {
+  async #dropIf(slot: string, e: { version: string; d: EntryData }): Promise<void> {
     if (await this.#cas(slot, e.version, undefined)) await this.#unlink(slot, e.d);
   }
 
@@ -502,11 +517,11 @@ export class StoreSessionIndex implements SessionIndex {
     const slot = await this.#slot(d.localId);
     for (let i = 0; i < CAS_ATTEMPTS; i++) {
       const old = await this.#read(slot);
-      const next: StoredEntry = { version: (old?.version ?? 0) + 1, value: await this.#value(slot, d) };
+      const next: StoredEntry = { version: nextVersion(old?.version), value: await this.#value(slot, d) };
       if (await this.#cas(slot, old?.version, next)) {
         // Linked after the write: until then a lookup does not see this session, as if it ran first.
         await this.#link(slot, d);
-        if (old) {
+        if (old?.d) {
           for (const [kind, value] of memberships(old.d)) {
             if (d[FIELD[kind]] !== value) await this.#store.removeMember(setName(await this.#indexKey(), kind, value), slot);
           }
@@ -522,8 +537,10 @@ export class StoreSessionIndex implements SessionIndex {
     for (let i = 0; i < CAS_ATTEMPTS; i++) {
       const e = await this.#read(slot);
       if (!e) return;
+      // A sign-out deletes the slot even when this process cannot open it; its memberships are pruned
+      // by the next lookup that finds the slot empty.
       if (await this.#cas(slot, e.version, undefined)) {
-        await this.#unlink(slot, e.d);
+        if (e.d) await this.#unlink(slot, e.d);
         return;
       }
     }
@@ -533,14 +550,14 @@ export class StoreSessionIndex implements SessionIndex {
     const now = Date.now();
     const slot = await this.#slot(localId);
     const e = await this.#read(slot);
-    if (!e || e.d.localId !== localId) return false;
+    if (!e?.d || e.d.localId !== localId) return false;
     if (ended(e.d, now) || pastLifetime(this.#life, e.d.createdAt, e.d.lastUsedAt, now)) {
-      await this.#dropIf(slot, e);
+      await this.#dropIf(slot, { version: e.version, d: e.d });
       return false;
     }
     if (now - e.d.lastUsedAt >= LAST_USED_RESOLUTION_MS) {
       // At most once a minute, and only if nobody wrote the slot meanwhile: a lost race loses nothing.
-      await this.#cas(slot, e.version, { version: e.version + 1, value: await this.#value(slot, { ...e.d, lastUsedAt: now }) });
+      await this.#cas(slot, e.version, { version: nextVersion(e.version), value: await this.#value(slot, { ...e.d, lastUsedAt: now }) });
     }
     return true;
   }
@@ -551,6 +568,7 @@ export class StoreSessionIndex implements SessionIndex {
       const e = await this.#read(slot);
       if (!e) return undefined;
       if (await this.#cas(slot, e.version, undefined)) {
+        if (!e.d) return undefined;
         await this.#unlink(slot, e.d);
         return e.d.localId === localId ? trackedOf(e.d) : undefined;
       }
@@ -565,7 +583,7 @@ export class StoreSessionIndex implements SessionIndex {
   async #prune(name: string, slot: string, kind: Kind, value: string): Promise<void> {
     await this.#store.removeMember(name, slot);
     const again = await this.#read(slot);
-    if (again && again.d[FIELD[kind]] === value) await this.#store.addMember(name, slot);
+    if (again && (!again.d || again.d[FIELD[kind]] === value)) await this.#store.addMember(name, slot);
   }
 
   async #find(kind: Kind, value: string): Promise<string[]> {
@@ -574,12 +592,13 @@ export class StoreSessionIndex implements SessionIndex {
     const out: string[] = [];
     for (const slot of await this.#store.members(name)) {
       const e = await this.#read(slot);
-      if (!e || e.d[FIELD[kind]] !== value) {
+      if (e && !e.d) continue; // a miss that keeps the entry keeps its membership too
+      if (!e?.d || e.d[FIELD[kind]] !== value) {
         await this.#prune(name, slot, kind, value);
         continue;
       }
       if (ended(e.d, now) || pastLifetime(this.#life, e.d.createdAt, e.d.lastUsedAt, now)) {
-        await this.#dropIf(slot, e);
+        await this.#dropIf(slot, { version: e.version, d: e.d });
         continue;
       }
       out.push(e.d.localId);

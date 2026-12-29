@@ -6,7 +6,8 @@
 // hashed keys, and redaction.
 
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import crypto, { randomBytes } from 'node:crypto';
+import { syncBuiltinESMExports } from 'node:module';
 import { after, before, describe, it, mock } from 'node:test';
 import { inspect } from 'node:util';
 import {
@@ -289,17 +290,19 @@ describe('token cache: lifetimes at the read', () => {
     const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
     await index.add({ localId: 'L-w', person: 'urn:uuid:w' });
     const version = () => store.entries()[0]![1].version;
-    assert.equal(version(), 1);
+    const first = version();
+    assert.match(first, /^[A-Za-z0-9_-]{22}\.1$/);
+    const gen = first.slice(0, 22);
     for (let i = 0; i < 10; i++) {
       mock.timers.tick(5_000);
       await index.containsAsync('L-w');
     }
-    assert.equal(version(), 1, '50 seconds: no write');
+    assert.equal(version(), first, '50 seconds: no write');
     mock.timers.tick(10_000);
     await index.containsAsync('L-w');
-    assert.equal(version(), 2, 'a minute: one write');
+    assert.equal(version(), `${gen}.2`, 'a minute: one write, in the same generation');
     await index.containsAsync('L-w');
-    assert.equal(version(), 2);
+    assert.equal(version(), `${gen}.2`);
   });
 });
 
@@ -497,6 +500,162 @@ describe('token cache: the replay cache', () => {
     cache.checkAndRecord('1', until);
     cache.checkAndRecord('2', until);
     assert.throws(() => cache.checkAndRecord('3', until), /cannot record another/);
+  });
+});
+
+describe('token cache: key errors, unknown kids, versions, shared instances, eviction', () => {
+  it('C1: a key provider that throws deletes nothing; once it works again the entry is found', async () => {
+    const store = new MemorySessionStore();
+    const keys = staticKeys();
+    let fail = 0;
+    const flaky = {
+      current: () => keys.current(),
+      byId: (kid: string) => {
+        if (fail > 0) {
+          fail--;
+          throw new Error('key service unavailable');
+        }
+        return keys.byId(kid);
+      },
+      indexKey: () => keys.indexKey(),
+    };
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: flaky });
+    await index.add({ localId: 'L-c1', person: 'urn:uuid:c1' });
+    fail = 1;
+    await assert.rejects(index.containsAsync('L-c1'), /unavailable/);
+    assert.equal(store.size, 1, 'kept');
+    assert.equal(await index.containsAsync('L-c1'), true);
+    fail = 1;
+    await assert.rejects(index.byPerson('urn:uuid:c1'), /unavailable/);
+    assert.deepEqual(await index.byPerson('urn:uuid:c1'), ['L-c1'], 'membership kept too');
+  });
+
+  it('C1: only a tag failure or a malformed envelope deletes', async () => {
+    const store = new MemorySessionStore();
+    const keys = staticKeys();
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: keys });
+    await index.add({ localId: 'L-t', person: 'urn:uuid:t' });
+    const [slot, e] = store.entries()[0]!;
+    const env = e.value as { ct: string };
+    const ct = Buffer.from(env.ct, 'base64url');
+    ct[ct.length - 1]! ^= 1;
+    store.set(slot, { ...e, value: { ...e.value, ct: ct.toString('base64url') } as never });
+    assert.equal(await index.containsAsync('L-t'), false);
+    assert.equal(store.size, 0, 'a tag failure deletes');
+    await index.add({ localId: 'L-m', person: 'urn:uuid:m' });
+    const [slot2, e2] = store.entries()[0]!;
+    store.set(slot2, { ...e2, value: { v: 1, kid: 'k1', nonce: 'short', ct: 'x' } });
+    assert.equal(await index.containsAsync('L-m'), false);
+    assert.equal(store.size, 0, 'a malformed envelope deletes');
+  });
+
+  it('C2: an unknown kid is a miss that keeps the entry; the process that knows the kid still reads it', async () => {
+    const store = new MemorySessionStore();
+    const k1 = randomBytes(32);
+    const k2 = randomBytes(32);
+    const ik = randomBytes(32);
+    const a = new StoreSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2 }, 'k2', ik) });
+    const b = new StoreSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', ik) });
+    await a.add({ localId: 'L-k2', person: 'urn:uuid:k2', idpSession: 'S-k2' });
+    assert.equal(await b.containsAsync('L-k2'), false);
+    assert.deepEqual(await b.byPerson('urn:uuid:k2'), []);
+    assert.deepEqual(await b.byIdpSession('S-k2'), []);
+    assert.equal(store.size, 1, 'the entry survives');
+    assert.equal(await a.containsAsync('L-k2'), true);
+    assert.deepEqual(await a.byPerson('urn:uuid:k2'), ['L-k2'], 'and its membership');
+  });
+
+  it('C3: after delete and re-create, a compare-and-set against the old version fails and the new entry is untouched', async () => {
+    const store = new MemorySessionStore();
+    const keys = staticKeys();
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: keys });
+    await index.add({ localId: 'L-v', person: 'urn:uuid:old' });
+    const [slot, before] = store.entries()[0]!;
+    await index.remove('L-v');
+    await index.add({ localId: 'L-v', person: 'urn:uuid:new' });
+    const now = store.get(slot)!;
+    assert.notEqual(now.version, before.version);
+    assert.equal(store.compareAndSet(slot, before.version, before), false);
+    assert.deepEqual(store.get(slot), now);
+    assert.deepEqual(await index.byPerson('urn:uuid:new'), ['L-v']);
+    assert.deepEqual(await index.byPerson('urn:uuid:old'), []);
+  });
+
+  it('C3: a lastUsedAt write-back that read before a sign-out and a new sign-in does not restore the old entry', async () => {
+    const inner = new MemorySessionStore();
+    let gate: (() => void) | undefined;
+    let paused: Promise<void> | undefined;
+    const store = {
+      get: (s: string) => inner.get(s), set: (s: string, e: never) => inner.set(s, e), delete: (s: string) => inner.delete(s),
+      addMember: (n: string, m: string) => inner.addMember(n, m), removeMember: (n: string, m: string) => inner.removeMember(n, m), members: (n: string) => inner.members(n),
+      compareAndSet: async (s: string, v: string | undefined, next: never) => {
+        if (paused) await paused;
+        return inner.compareAndSet(s, v, next);
+      },
+    };
+    const keys = staticKeys();
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: keys });
+    const other = new StoreSessionIndex({ store: inner, cacheKeyProvider: keys });
+    mock.timers.enable({ apis: ['Date'], now: Date.parse('2027-02-01T00:00:00Z') });
+    try {
+      await index.add({ localId: 'L-r', person: 'urn:uuid:before' });
+      mock.timers.tick(2 * MINUTE);
+      paused = new Promise((r) => { gate = r; });
+      const touching = index.containsAsync('L-r'); // reads the old version, waits at its compare-and-set
+      await tick();
+      await other.remove('L-r');
+      await other.add({ localId: 'L-r', person: 'urn:uuid:after' });
+      paused = undefined;
+      gate!();
+      assert.equal(await touching, true);
+      assert.deepEqual(await other.byPerson('urn:uuid:after'), ['L-r']);
+      assert.deepEqual(await other.byPerson('urn:uuid:before'), []);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('C4: the memory index\'s key belongs to the index, so two receivers over one index read each other\'s sessions', async () => {
+    const shared = new MemorySessionIndex();
+    const one = new SignalsReceiver({ transmitter: 'https://t.example', sessionIndex: shared, onEndSessions: () => {}, log: quiet });
+    const two = new SignalsReceiver({ transmitter: 'https://t.example', sessionIndex: shared, onEndSessions: () => {}, log: quiet });
+    await one.track('L-one', login('erin', 'IDP-erin'));
+    assert.deepEqual(await two.sessionIndex.byPerson('urn:uuid:erin'), ['L-one']);
+    await two.untrack('L-one');
+    assert.deepEqual(await one.sessionIndex.byPerson('urn:uuid:erin'), []);
+  });
+
+  it('C5: eviction at the bound decrypts nothing, and evicts the oldest', () => {
+    const index = new MemorySessionIndex(50);
+    for (let i = 0; i < 50; i++) index.add({ localId: `E-${i}`, person: `urn:uuid:e${i}`, idpSession: `S-${i}` });
+    const spy = mock.method(crypto, 'createDecipheriv');
+    syncBuiltinESMExports();
+    try {
+      for (let i = 50; i < 150; i++) index.add({ localId: `E-${i}`, person: `urn:uuid:e${i}`, idpSession: `S-${i}` });
+      assert.equal(spy.mock.callCount(), 0, 'no decrypt while evicting');
+    } finally {
+      spy.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(index.size, 50);
+    assert.equal(index.contains('E-99'), false);
+    assert.equal(index.contains('E-100'), true);
+    assert.deepEqual(index.byIdpSession('S-0'), []);
+    assert.deepEqual(index.byPerson('urn:uuid:e149'), ['E-149']);
+  });
+
+  it('C5: the spy sees a decrypt when one does happen (the check above can fail)', () => {
+    const index = new MemorySessionIndex(5);
+    index.add({ localId: 'E-x', person: 'urn:uuid:x' });
+    const spy = mock.method(crypto, 'createDecipheriv');
+    syncBuiltinESMExports();
+    try {
+      index.contains('E-x');
+      assert.ok(spy.mock.callCount() >= 1);
+    } finally {
+      spy.mock.restore();
+      syncBuiltinESMExports();
+    }
   });
 });
 
