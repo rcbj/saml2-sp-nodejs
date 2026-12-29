@@ -156,10 +156,14 @@ export class ServiceProvider {
 
   /**
    * {@link decide} for the local session `localId` in `sessions` (the receiver's index). A session
-   * that ended, or was never tracked, is denied without asking the engine.
+   * that ended, or was never tracked, is denied without asking the engine. An index with
+   * `containsAsync` (a {@link StoreSessionIndex}) is asked that; otherwise its synchronous `contains`.
    */
-  async decideSession(sessions: { contains(localId: string): boolean | Promise<boolean> } | undefined, localId: string | undefined, login: SamlLogin, access: AccessRequest): Promise<Decision> {
-    if (!sessions || localId == null || !(await sessions.contains(localId))) {
+  async decideSession(sessions: { contains?(localId: string): boolean; containsAsync?(localId: string): Promise<boolean> } | undefined, localId: string | undefined, login: SamlLogin, access: AccessRequest): Promise<Decision> {
+    const live = !sessions || localId == null ? false
+      : typeof sessions.containsAsync === 'function' ? (await sessions.containsAsync(localId)) === true
+        : typeof sessions.contains === 'function' ? sessions.contains(localId) === true : false;
+    if (!live) {
       await loadDecision();
       return deny('no signed-in session');
     }

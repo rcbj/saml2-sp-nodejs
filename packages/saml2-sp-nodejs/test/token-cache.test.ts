@@ -10,7 +10,7 @@ import { randomBytes } from 'node:crypto';
 import { after, before, describe, it, mock } from 'node:test';
 import { inspect } from 'node:util';
 import {
-  EVENT, HashedReplayCache, MemoryReplayCache, MemorySessionIndex, MemorySessionStore, RandomCacheKeyProvider,
+  DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, EXTENDED_ENDING_EVENTS, HashedReplayCache, MemoryReplayCache, MemorySessionIndex, MemorySessionStore, RandomCacheKeyProvider,
   ServiceProvider, SignalsReceiver, StaticCacheKeyProvider, StoreSessionIndex, resolveConfig, type ReplayCache, type SamlLogin,
 } from '../src/index.ts';
 import { aadFor, isEnvelope, openWith, seal, slotKeyWith } from '../src/cache.ts';
@@ -119,13 +119,13 @@ describe('token cache: StoreSessionIndex', () => {
     assert.deepEqual(await b.byPerson('urn:uuid:p'), ['L-1']);
     assert.deepEqual(await b.byEmail('p@example.com'), ['L-1']);
     assert.deepEqual(await b.byIdpSession('S-1'), ['L-1']);
-    assert.equal(await b.contains('L-1'), true);
+    assert.equal(await b.containsAsync('L-1'), true);
     const [slot, entry] = store.entries()[0]!;
     assert.equal(slot, slotKeyWith(undefined, 'L-1'));
     assert.equal((entry.value as { v: number }).v, 0);
     for (const name of store.setNames()) assert.ok(!name.includes('urn:uuid:p') && !name.includes('S-1') && !name.includes('example'), name);
     await b.remove('L-1');
-    assert.equal(await a.contains('L-1'), false);
+    assert.equal(await a.containsAsync('L-1'), false);
     assert.equal(store.size, 0);
     assert.deepEqual(store.setNames(), []);
   });
@@ -150,12 +150,12 @@ describe('token cache: StoreSessionIndex', () => {
     const [, legacy] = store.entries()[0]!;
     const slot = slotKeyWith(keys.indexKey(), 'L-legacy');
     store.set(slot, legacy);
-    assert.equal(await sealed.contains('L-legacy'), false);
+    assert.equal(await sealed.containsAsync('L-legacy'), false);
     assert.equal(store.get(slot), undefined, 'deleted');
 
     await sealed.add({ localId: 'L-2', person: 'urn:uuid:two' });
     const other = new StoreSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1: randomBytes(32) }, 'k1', keys.indexKey()) });
-    assert.equal(await other.contains('L-2'), false, 'another key');
+    assert.equal(await other.containsAsync('L-2'), false, 'another key');
     assert.equal(store.get(slotKeyWith(keys.indexKey(), 'L-2')), undefined);
 
     await sealed.add({ localId: 'L-3', person: 'urn:uuid:three' });
@@ -163,8 +163,8 @@ describe('token cache: StoreSessionIndex', () => {
     const s3 = slotKeyWith(keys.indexKey(), 'L-3');
     const s4 = slotKeyWith(keys.indexKey(), 'L-4');
     store.set(s4, store.get(s3)!);
-    assert.equal(await sealed.contains('L-4'), false, 'an entry copied to another slot does not open');
-    assert.equal(await sealed.contains('L-3'), true);
+    assert.equal(await sealed.containsAsync('L-4'), false, 'an entry copied to another slot does not open');
+    assert.equal(await sealed.containsAsync('L-3'), true);
   });
 
   it('rotation: entries written under an older kid stay readable; new ones use the current kid', async () => {
@@ -203,7 +203,7 @@ describe('token cache: StoreSessionIndex', () => {
     const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
     await index.add({ localId: 'L-n', person: 'urn:uuid:n' });
     assert.deepEqual(await index.byPerson('urn:uuid:n'), ['L-n']);
-    assert.equal((await index.take('L-n'))?.localId, 'L-n');
+    assert.equal((await index.takeAsync('L-n'))?.localId, 'L-n');
     assert.deepEqual(await index.byPerson('urn:uuid:n'), []);
   });
 
@@ -224,16 +224,27 @@ describe('token cache: lifetimes at the read', () => {
     const make = (o: { idleTimeout?: number; absoluteLifetime?: number } = {}) => (kind === 'memory'
       ? new MemorySessionIndex(100, o)
       : new StoreSessionIndex({ store: new MemorySessionStore(), cacheKeyProvider: staticKeys(), ...o }));
+    const has = async (index: MemorySessionIndex | StoreSessionIndex, id: string): Promise<boolean> => (index instanceof MemorySessionIndex
+      ? index.contains(id)
+      : index.containsAsync(id));
 
-    it(`${kind}: idle timeout (24 h default) is checked at the read, and use keeps a session alive`, async () => {
+    it(`${kind}: no idle timeout by default, so a session nobody touched is still found`, async () => {
       const index = make();
+      await index.add({ localId: 'L-quiet', person: 'urn:uuid:q' });
+      mock.timers.tick(25 * 24 * HOUR);
+      assert.deepEqual(await index.byPerson('urn:uuid:q'), ['L-quiet']);
+      assert.equal(await has(index, 'L-quiet'), true);
+    });
+
+    it(`${kind}: an idle timeout, when set, is checked at the read, and use keeps a session alive`, async () => {
+      const index = make({ idleTimeout: 24 * HOUR });
       await index.add({ localId: 'L-busy', person: 'urn:uuid:i' });
       await index.add({ localId: 'L-idle', person: 'urn:uuid:i' });
       for (let h = 0; h < 30; h++) {
         mock.timers.tick(HOUR);
-        assert.equal(await index.contains('L-busy'), true, `hour ${h}`);
+        assert.equal(await has(index, 'L-busy'), true, `hour ${h}`);
       }
-      assert.equal(await index.contains('L-idle'), false);
+      assert.equal(await has(index, 'L-idle'), false);
     });
 
     it(`${kind}: absolute lifetime (30 days default) ends a session however busy`, async () => {
@@ -242,26 +253,27 @@ describe('token cache: lifetimes at the read', () => {
       for (let d = 0; d < 29; d++) {
         for (let h = 0; h < 24; h += 12) {
           mock.timers.tick(12 * HOUR);
-          assert.equal(await index.contains('L-a'), true);
+          assert.equal(await has(index, 'L-a'), true);
         }
       }
       mock.timers.tick(24 * HOUR);
-      assert.equal(await index.contains('L-a'), false);
+      assert.equal(await has(index, 'L-a'), false);
     });
 
     it(`${kind}: 0 turns each lifetime off`, async () => {
       const index = make({ idleTimeout: 0, absoluteLifetime: 0 });
       await index.add({ localId: 'L-forever', person: 'urn:uuid:f' });
       mock.timers.tick(90 * 24 * HOUR);
-      assert.equal(await index.contains('L-forever'), true);
+      assert.equal(await has(index, 'L-forever'), true);
     });
 
-    it(`${kind}: a revocation lookup still names a session past its lifetime once, then forgets it`, async () => {
-      const index = make();
-      await index.add({ localId: 'L-old', person: 'urn:uuid:o' });
+    it(`${kind}: a lookup never names a session past its lifetime, and deletes it`, async () => {
+      const index = make({ idleTimeout: 24 * HOUR });
+      await index.add({ localId: 'L-old', person: 'urn:uuid:o', idpSession: 'S-old' });
       mock.timers.tick(25 * HOUR);
-      assert.deepEqual(await index.byPerson('urn:uuid:o'), ['L-old']);
       assert.deepEqual(await index.byPerson('urn:uuid:o'), []);
+      assert.deepEqual(await index.byIdpSession('S-old'), []);
+      if (index instanceof MemorySessionIndex) assert.equal(index.size, 0);
     });
 
     it(`${kind}: an entry past its own expiresAt is never named`, async () => {
@@ -280,13 +292,13 @@ describe('token cache: lifetimes at the read', () => {
     assert.equal(version(), 1);
     for (let i = 0; i < 10; i++) {
       mock.timers.tick(5_000);
-      await index.contains('L-w');
+      await index.containsAsync('L-w');
     }
     assert.equal(version(), 1, '50 seconds: no write');
     mock.timers.tick(10_000);
-    await index.contains('L-w');
+    await index.containsAsync('L-w');
     assert.equal(version(), 2, 'a minute: one write');
-    await index.contains('L-w');
+    await index.containsAsync('L-w');
     assert.equal(version(), 2);
   });
 });
@@ -297,27 +309,30 @@ describe('token cache: revocation on Shared Signals through a shared store', () 
   after(async () => { await t.close(); });
 
   const user = (person: string) => ({ format: 'iss_sub', iss: t.url, sub: `urn:uuid:${person}` });
-  const cases: Array<{ name: string; type: string; subject: () => object; gone: string[] }> = [
+  const cases: Array<{ name: string; type: string; subject: () => object; gone: string[]; extended?: boolean }> = [
     { name: 'CAEP session-revoked by session', type: EVENT.sessionRevoked, subject: () => ({ format: 'complex', user: user('alice'), session: { format: 'opaque', id: 'IDP-alice-1' } }), gone: ['L-alice-1'] },
     { name: 'CAEP session-revoked by subject only', type: EVENT.sessionRevoked, subject: () => user('alice'), gone: ['L-alice-1', 'L-alice-2'] },
-    { name: 'CAEP credential-change', type: EVENT.credentialChange, subject: () => user('alice'), gone: ['L-alice-1', 'L-alice-2'] },
-    { name: 'CAEP token-claims-change', type: EVENT.tokenClaimsChange, subject: () => user('alice'), gone: ['L-alice-1', 'L-alice-2'] },
+    { name: 'CAEP credential-change', type: EVENT.credentialChange, subject: () => user('alice'), gone: ['L-alice-1', 'L-alice-2'], extended: true },
+    { name: 'CAEP token-claims-change', type: EVENT.tokenClaimsChange, subject: () => user('alice'), gone: ['L-alice-1', 'L-alice-2'], extended: true },
     { name: 'RISC sessions-revoked', type: EVENT.sessionsRevoked, subject: () => user('alice'), gone: ['L-alice-1', 'L-alice-2'] },
     { name: 'RISC account-disabled', type: EVENT.accountDisabled, subject: () => user('alice'), gone: ['L-alice-1', 'L-alice-2'] },
     { name: 'RISC account-purged', type: EVENT.accountPurged, subject: () => user('alice'), gone: ['L-alice-1', 'L-alice-2'] },
     { name: 'RISC credential-compromise by email', type: EVENT.credentialCompromise, subject: () => ({ format: 'email', email: 'ALICE@example.com' }), gone: ['L-alice-1', 'L-alice-2'] },
-    { name: 'RISC identifier-changed', type: EVENT.identifierChanged, subject: () => ({ format: 'email', email: 'alice@example.com' }), gone: ['L-alice-1', 'L-alice-2'] },
+    { name: 'RISC identifier-changed', type: EVENT.identifierChanged, subject: () => ({ format: 'email', email: 'alice@example.com' }), gone: ['L-alice-1', 'L-alice-2'], extended: true },
+    { name: 'CAEP credential-change with the default endOn (ends nothing)', type: EVENT.credentialChange, subject: () => user('alice'), gone: [] },
+    { name: 'CAEP token-claims-change with the default endOn (ends nothing)', type: EVENT.tokenClaimsChange, subject: () => user('alice'), gone: [] },
+    { name: 'RISC identifier-changed with the default endOn (ends nothing)', type: EVENT.identifierChanged, subject: () => ({ format: 'email', email: 'alice@example.com' }), gone: [] },
     { name: 'CAEP assurance-level-change (ends nothing)', type: EVENT.assuranceLevelChange, subject: () => user('alice'), gone: [] },
   ];
 
   for (const c of cases) {
-    it(`${c.name} removes exactly ${c.gone.length ? c.gone.join(', ') : 'nothing'}, seen from another process`, async () => {
+    it(`${c.name}${c.extended ? ' (endOn: EXTENDED_ENDING_EVENTS)' : ''} removes exactly ${c.gone.length ? c.gone.join(', ') : 'nothing'}, seen from another process`, async () => {
       const store = new MemorySessionStore();
       const keys = staticKeys();
       const here = new StoreSessionIndex({ store, cacheKeyProvider: keys });
       const there = new StoreSessionIndex({ store, cacheKeyProvider: keys });
       const ended: string[] = [];
-      const r = new SignalsReceiver({ transmitter: t.url, sessionIndex: here, onEndSessions: (ids) => { ended.push(...ids); }, pollIntervalMs: 60_000, addSubjects: false, log: quiet });
+      const r = new SignalsReceiver({ transmitter: t.url, sessionIndex: here, onEndSessions: (ids) => { ended.push(...ids); }, pollIntervalMs: 60_000, addSubjects: false, log: quiet, ...(c.extended ? { endOn: EXTENDED_ENDING_EVENTS } : {}) });
       await r.start();
       r.stop();
       const all = ['L-alice-1', 'L-alice-2', 'L-bob-1'];
@@ -328,9 +343,19 @@ describe('token cache: revocation on Shared Signals through a shared store', () 
       await r.pollOnce();
       await r.pollOnce(); // acknowledges
       assert.deepEqual(ended.sort(), [...c.gone].sort());
-      for (const id of all) assert.equal(await there.contains(id), !c.gone.includes(id), id);
+      for (const id of all) assert.equal(await there.containsAsync(id), !c.gone.includes(id), id);
     });
   }
+
+  it('the default ending and requested events are exactly the earlier ones', () => {
+    assert.deepEqual([...DEFAULT_ENDING_EVENTS], [EVENT.sessionRevoked, EVENT.accountDisabled, EVENT.accountPurged, EVENT.credentialCompromise, EVENT.sessionsRevoked]);
+    assert.deepEqual([...DEFAULT_EVENTS_REQUESTED], [
+      EVENT.sessionRevoked, EVENT.credentialChange, EVENT.assuranceLevelChange, EVENT.tokenClaimsChange,
+      EVENT.accountDisabled, EVENT.accountEnabled, EVENT.accountPurged, EVENT.credentialCompromise,
+      EVENT.sessionsRevoked, EVENT.accountCredentialChangeRequired,
+    ]);
+    assert.deepEqual([...EXTENDED_ENDING_EVENTS], [...DEFAULT_ENDING_EVENTS, EVENT.credentialChange, EVENT.tokenClaimsChange, EVENT.identifierChanged]);
+  });
 
   it('with no receiver configured nothing is removed (the default)', async () => {
     const index = new MemorySessionIndex();
@@ -370,7 +395,7 @@ describe('token cache: revocation on Shared Signals through a shared store', () 
       await r.pollOnce();
       // Every session that existed before the event is gone; one created during it either ended or is
       // tracked and findable, never lost in between.
-      for (const id of before) assert.equal(await there.contains(id), false, id);
+      for (const id of before) assert.equal(await there.containsAsync(id), false, id);
       const left = new Set(await here.byPerson(`urn:uuid:carol${round}`));
       for (const id of during) assert.ok(ended.has(id) !== left.has(id), `${id}: ended ${ended.has(id)}, tracked ${left.has(id)}`);
     }
@@ -413,7 +438,7 @@ describe('token cache: concurrency over one shared store', () => {
     }
   });
 
-  it('concurrent take() of one session in two processes hands it to exactly one', async () => {
+  it('concurrent takeAsync() of one session in two processes hands it to exactly one', async () => {
     const store = new MemorySessionStore();
     const keys = staticKeys();
     const a = new StoreSessionIndex({ store, cacheKeyProvider: keys });
@@ -421,7 +446,7 @@ describe('token cache: concurrency over one shared store', () => {
     for (let round = 0; round < 50; round++) {
       await a.add({ localId: `T-${round}`, person: 'urn:uuid:t' });
       const gate = barrier();
-      const runs = [a, b, a, b].map(async (x) => { await gate.wait(); return x.take(`T-${round}`); });
+      const runs = [a, b, a, b].map(async (x) => { await gate.wait(); return x.takeAsync(`T-${round}`); });
       gate.open();
       const got = await Promise.all(runs);
       assert.equal(got.filter(Boolean).length, 1, `round ${round}`);
@@ -472,6 +497,43 @@ describe('token cache: the replay cache', () => {
     cache.checkAndRecord('1', until);
     cache.checkAndRecord('2', until);
     assert.throws(() => cache.checkAndRecord('3', until), /cannot record another/);
+  });
+});
+
+describe('token cache: the synchronous API stays synchronous', () => {
+  it('MemorySessionIndex.contains and take answer at once, never with a promise', () => {
+    const memory = new MemorySessionIndex();
+    memory.add({ localId: 'L-s', person: 'urn:uuid:s' });
+    const live = memory.contains('L-s');
+    assert.equal(typeof live, 'boolean');
+    assert.equal(live, true);
+    const taken = memory.take('L-s');
+    assert.ok(!(taken instanceof Promise));
+    assert.equal(taken?.localId, 'L-s');
+    assert.equal(memory.contains('L-s'), false);
+  });
+
+  it('StoreSessionIndex has only containsAsync and takeAsync, so nothing mistakes a promise for a live session', () => {
+    const index = new StoreSessionIndex({ store: new MemorySessionStore(), cacheKeyProvider: staticKeys() });
+    assert.equal((index as unknown as { contains?: unknown }).contains, undefined);
+    assert.equal((index as unknown as { take?: unknown }).take, undefined);
+  });
+
+  it('decideSession asks containsAsync when the index has it, and denies an ended session', async () => {
+    const config = { entityId: SP_ENTITY, acsUrl: ACS, privateKey: SP_KEY, certificate: SP_CERT, idpMetadata: idpMetadata() };
+    const sp = await ServiceProvider.create(config);
+    const index = new StoreSessionIndex({ store: new MemorySessionStore(), cacheKeyProvider: staticKeys() });
+    const access = { action: 'read', resourceType: 'doc', resourceId: '1' };
+    const who = login('dana', 'IDP-d');
+    assert.equal((await sp.decideSession(index, 'L-d', who, access as never)).why, 'no signed-in session');
+    await index.add({ localId: 'L-d', person: 'urn:uuid:dana' });
+    assert.notEqual((await sp.decideSession(index, 'L-d', who, access as never)).why, 'no signed-in session');
+    await index.remove('L-d');
+    assert.equal((await sp.decideSession(index, 'L-d', who, access as never)).why, 'no signed-in session');
+    const memory = new MemorySessionIndex();
+    assert.equal((await sp.decideSession(memory, 'L-d', who, access as never)).why, 'no signed-in session');
+    memory.add({ localId: 'L-d', person: 'urn:uuid:dana' });
+    assert.notEqual((await sp.decideSession(memory, 'L-d', who, access as never)).why, 'no signed-in session');
   });
 });
 

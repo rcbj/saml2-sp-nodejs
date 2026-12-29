@@ -10,10 +10,11 @@ Both stores work with nothing configured and need no external service, account, 
 |---|---|---|
 | Entries of the in-memory session index encrypted (AES-256-GCM, a random 32-byte key made when the index is built, held only in memory, never exported or logged) | **on** | none needed |
 | Slot keys: no store is keyed by a raw value. The session id, person, email, IdP session and assertion ID are each HMAC-SHA-256 under an index key, or SHA-256 without one | **on** | none needed |
-| `idleTimeout`: a tracked session unused this long is gone | **24 hours** | `idleTimeout` (milliseconds), `0` = off |
+| `idleTimeout`: a tracked session unused this long is gone | **off**, so a revocation always finds a session the application never touches | `idleTimeout` (milliseconds), `0` = off |
 | `absoluteLifetime`: a tracked session older than this is gone | **30 days** | `absoluteLifetime` (milliseconds), `0` = off |
 | Compare-and-set on every write of the built-in stores; `lastUsedAt` written back at most once a minute | **on** | none needed |
-| Revocation on CAEP and RISC events | on **when the application has configured a `SignalsReceiver`**; with no receiver nothing changes | `endOn` |
+| Revocation on CAEP and RISC events | on **when the application has configured a `SignalsReceiver`**, for the same five event types as before; with no receiver nothing changes | `endOn` |
+| Ending sessions also on `credential-change`, `token-claims-change`, `identifier-changed` | **off** | `endOn: EXTENDED_ENDING_EVENTS` |
 | Redaction of key providers, indexes, stores and the resolved configuration's private keys in `util.inspect`, `JSON.stringify` and `String()` | **on** | none needed |
 | Encrypted entries in a shared store (`StoreSessionIndex`) | **off**: entries are stored as fields, keys still hashed, one warning | `cacheKeyProvider` |
 | Replay-cache slot keys under a shared HMAC key | **off**: SHA-256 of the assertion ID, which needs nothing shared | `cacheKeyProvider` on `ServiceProvider` |
@@ -25,12 +26,12 @@ Both stores work with nothing configured and need no external service, account, 
 ```ts
 const signals = new SignalsReceiver({
   transmitter, tls, onEndSessions,
-  idleTimeout: 8 * 3600_000,        // default 24 h; 0 = off
+  idleTimeout: 8 * 3600_000,        // default 0 = off
   absoluteLifetime: 7 * 86_400_000, // default 30 days; 0 = off
 });
 ```
 
-- **Lifetimes are checked at the read.** No timer runs. `contains()` (and `ServiceProvider.decideSession()`, which calls it) answers false for a session past its `expiresAt`, its idle timeout or its absolute lifetime, and deletes it. `contains()` is what counts as use: it writes `lastUsedAt` back at most once a minute. A revocation lookup still names a session past its lifetimes once, and then forgets it, so the application ends a session that outlived the index rather than missing it.
+- **Lifetimes are checked at every read.** No timer runs. A session past its `expiresAt`, its absolute lifetime or (when set) its idle timeout is deleted at whichever read finds it, and is no session: `contains()` answers false and a lookup does not name it. `contains()` is what counts as use: it writes `lastUsedAt` back at most once a minute. There is no idle timeout by default because only `contains()` counts as use: an application that never calls it would otherwise lose revocation for every session left alone for a day. Keep the application's own session lifetime within `absoluteLifetime`.
 - **The bound is kept at the insert**: `new MemorySessionIndex(max)` (default 100,000). When it is full, sessions past their lifetimes go first, then the oldest.
 - **`destroy()`** forgets every session and fills the index's keys with zeros.
 
@@ -57,21 +58,31 @@ A `SessionStore` has `get`, `set`, `delete`, `addMember`, `removeMember`, `membe
 - **Rotation**: entries are written under `current()` and read by their own kid. Keep a retired kid in the provider until the entries written under it have expired.
 - **A key-management service**: any object with `current()`, `byId(kid)` and `indexKey()` will do, and each may return a promise. The library has no dependency on any such service.
 
-An application's own `SessionIndex` (the interface with `add`, `remove`, `byPerson`, `byEmail`, `byIdpSession`) still works, and keeps its entries as it always has. The receiver logs one warning that a `StoreSessionIndex` with a `cacheKeyProvider` keeps them encrypted.
+An application's own `SessionIndex` (the interface with `add`, `remove`, `byPerson`, `byEmail`, `byIdpSession`, and the synchronous `contains` and `take`) still works, and keeps its entries as it always has. `MemorySessionIndex.contains()` and `take()` stay synchronous. `StoreSessionIndex` has `containsAsync()` and `takeAsync()` instead, and no synchronous `contains` or `take`, so no caller can take a pending promise for a live session. `decideSession()` and the receiver use the async ones when an index has them. The receiver logs one warning that a `StoreSessionIndex` with a `cacheKeyProvider` keeps them encrypted.
 
 ## Revocation on Shared Signals
 
-With a receiver configured, these events end the sessions they name, through the index, so every process sharing it sees the removal (`DEFAULT_ENDING_EVENTS`):
+With a receiver configured, these events end the sessions they name, through the index, so every process sharing it sees the removal. The default list, `DEFAULT_ENDING_EVENTS`, is unchanged:
 
-| Event | Ends |
-|---|---|
-| CAEP `session-revoked` | the local sessions started from the IdP session it names; every session of the person when it names no session |
-| CAEP `credential-change` | every session of the person (they sign in again) |
-| CAEP `token-claims-change` | every session of the person (the next sign-in carries the new claims) |
-| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | every session of the person |
-| RISC `identifier-changed` | every session tracked under the old identifier |
+| Event | Ends | Default |
+|---|---|---|
+| CAEP `session-revoked` | the local sessions started from the IdP session it names; every session of the person when it names no session | on |
+| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | every session of the person | on |
+| CAEP `credential-change` | every session of the person (they sign in again) | opt-in |
+| CAEP `token-claims-change` | every session of the person (the next sign-in carries the new claims) | opt-in |
+| RISC `identifier-changed` | every session tracked under the old identifier | opt-in |
 
-`identifier-changed` is now also in `DEFAULT_EVENTS_REQUESTED`. `endOn` replaces the list. See [Handling CAEP and RISC events](signals.md) for each type.
+The opt-in three are in `EXTENDED_ENDING_EVENTS`:
+
+```ts
+const signals = new SignalsReceiver({
+  transmitter, tls, onEndSessions,
+  endOn: EXTENDED_ENDING_EVENTS,
+  eventsRequested: [...DEFAULT_EVENTS_REQUESTED, EVENT.identifierChanged],
+});
+```
+
+See [Handling CAEP and RISC events](signals.md) for each type.
 
 ## The replay cache
 

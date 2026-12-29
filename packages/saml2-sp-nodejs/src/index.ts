@@ -39,7 +39,7 @@ export { SignalsReceiver, addSubjectsSetting } from './ssf/receiver.ts';
 export type { SignalEvent, SignalsReceiverOptions } from './ssf/receiver.ts';
 export { MemorySessionIndex, MemorySessionStore, StoreSessionIndex, trackedFrom, DEFAULT_SUBJECT_ATTRIBUTE } from './ssf/session-index.ts';
 export type { SessionIndex, SessionIndexOptions, SessionStore, StoredEntry, StoreSessionIndexOptions, TrackedSession } from './ssf/session-index.ts';
-export { EVENT, CAEP_EVENTS, RISC_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_ENDING_EVENTS, subjectOf } from './ssf/events.ts';
+export { EVENT, CAEP_EVENTS, RISC_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_ENDING_EVENTS, EXTENDED_ENDING_EVENTS, subjectOf } from './ssf/events.ts';
 export {
   POLICIES_CHANGED_EVENT, AMR_ATTRIBUTES, IYA_PEP_SPEC, NOT_INSTALLED as PEP_NOT_INSTALLED, deny, unavailable, expandPlaceholder, pepSection, subjectOf as pepSubjectOf,
   wantsEvents, statusMap, jwkThumbprint, pemThumbprint, sameThumbprint, buildPep, engineSubject, engineAccess,

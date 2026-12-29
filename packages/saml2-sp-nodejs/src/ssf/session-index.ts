@@ -14,7 +14,7 @@
 
 import type { SamlLogin } from '../response.ts';
 import {
-  LAST_USED_RESOLUTION_MS, RandomCacheKeyProvider, isEnvelope, lifetimesOf, openWith, pastLifetime, seal, slotKeyWith,
+  DEFAULT_ABSOLUTE_LIFETIME_MS, LAST_USED_RESOLUTION_MS, RandomCacheKeyProvider, isEnvelope, lifetimesOf, openWith, pastLifetime, seal, slotKeyWith,
   type CacheKeyProvider, type CacheLifetimes, type Envelope,
 } from '../cache.ts';
 
@@ -47,11 +47,18 @@ export interface SessionIndex {
   byPerson(person: string): string[] | Promise<string[]>;
   byEmail(email: string): string[] | Promise<string[]>;
   byIdpSession(idpSession: string): string[] | Promise<string[]>;
-  /** Whether `localId` is still tracked. An expired session, or one past its lifetimes, is absent. */
-  contains?(localId: string): boolean | Promise<boolean>;
-  /** The tracked session, removed. Used when a sign-out queues Remove Subject. */
-  take?(localId: string): TrackedSession | undefined | Promise<TrackedSession | undefined>;
+  /** Whether `localId` is still tracked. An expired session, or one past its lifetimes, is absent. Synchronous. */
+  contains?(localId: string): boolean;
+  /** The tracked session, removed. Used when a sign-out queues Remove Subject. Synchronous. */
+  take?(localId: string): TrackedSession | undefined;
+  /** {@link contains} for an index over an asynchronous store; used instead of `contains` when present. */
+  containsAsync?(localId: string): Promise<boolean>;
+  /** {@link take} for an index over an asynchronous store; used instead of `take` when present. */
+  takeAsync?(localId: string): Promise<TrackedSession | undefined>;
 }
+
+/** The index's defaults: no idle timeout (a revocation always finds a session nobody touched), a 30-day absolute lifetime. */
+const INDEX_LIFETIMES: Required<CacheLifetimes> = { idleTimeout: 0, absoluteLifetime: DEFAULT_ABSOLUTE_LIFETIME_MS };
 
 /** Lifetimes of a built-in index's entries. */
 export interface SessionIndexOptions extends CacheLifetimes {
@@ -129,9 +136,8 @@ function describe(name: string, detail: string): Record<string | symbol, () => s
 /**
  * One process's memory, bounded: expired sessions go first, then the oldest. Every entry is sealed
  * under a random key made when the index is built and never leaving it; every key is a slot key.
- * `idleTimeout` (default 24 h) and `absoluteLifetime` (default 30 days) are checked at the read, and
- * `lastUsedAt` is written back by {@link contains} at most once a minute. An entry past a lifetime is
- * absent to `contains`; a revocation lookup still names it once, so the application ends its session.
+ * `absoluteLifetime` (default 30 days) and `idleTimeout` (default off) are checked at every read, and an
+ * entry past either is deleted there. `lastUsedAt` is written back by {@link contains} at most once a minute.
  */
 export class MemorySessionIndex implements SessionIndex {
   readonly #entries = new Map<string, { version: number; env: Envelope }>();
@@ -143,7 +149,7 @@ export class MemorySessionIndex implements SessionIndex {
 
   constructor(max = 100_000, options: SessionIndexOptions = {}) {
     this.#max = max;
-    this.#life = lifetimesOf(options);
+    this.#life = lifetimesOf(options, INDEX_LIFETIMES);
     this.#ns = options.namespace ?? DEFAULT_NAMESPACE;
   }
 
@@ -247,11 +253,10 @@ export class MemorySessionIndex implements SessionIndex {
         set.delete(slot);
         continue;
       }
-      if (ended(d, now)) {
+      if (ended(d, now) || pastLifetime(this.#life, d.createdAt, d.lastUsedAt, now)) {
         this.#drop(slot, d);
         continue;
       }
-      if (pastLifetime(this.#life, d.createdAt, d.lastUsedAt, now)) this.#drop(slot, d);
       out.push(d.localId);
     }
     if (!set.size) this.#sets.delete(name);
@@ -415,7 +420,11 @@ export interface StoreSessionIndexOptions extends SessionIndexOptions {
 let warnedPlaintext = false;
 const CAS_ATTEMPTS = 16;
 
-/** A {@link SessionIndex} over an application's shared {@link SessionStore}. Every method resolves. */
+/**
+ * A {@link SessionIndex} over an application's shared {@link SessionStore}. Every method resolves; it
+ * has `containsAsync` and `takeAsync` and no synchronous `contains` or `take`, so no caller can mistake
+ * a pending answer for a live session.
+ */
 export class StoreSessionIndex implements SessionIndex {
   readonly #store: SessionStore;
   readonly #keys: CacheKeyProvider | undefined;
@@ -426,7 +435,7 @@ export class StoreSessionIndex implements SessionIndex {
     if (!options?.store) throw new Error('StoreSessionIndex needs a store');
     this.#store = options.store;
     this.#keys = options.cacheKeyProvider;
-    this.#life = lifetimesOf(options);
+    this.#life = lifetimesOf(options, INDEX_LIFETIMES);
     this.#ns = options.namespace ?? DEFAULT_NAMESPACE;
     if (!this.#keys && !warnedPlaintext) {
       warnedPlaintext = true;
@@ -520,7 +529,7 @@ export class StoreSessionIndex implements SessionIndex {
     }
   }
 
-  async contains(localId: string): Promise<boolean> {
+  async containsAsync(localId: string): Promise<boolean> {
     const now = Date.now();
     const slot = await this.#slot(localId);
     const e = await this.#read(slot);
@@ -536,7 +545,7 @@ export class StoreSessionIndex implements SessionIndex {
     return true;
   }
 
-  async take(localId: string): Promise<TrackedSession | undefined> {
+  async takeAsync(localId: string): Promise<TrackedSession | undefined> {
     const slot = await this.#slot(localId);
     for (let i = 0; i < CAS_ATTEMPTS; i++) {
       const e = await this.#read(slot);
@@ -569,11 +578,10 @@ export class StoreSessionIndex implements SessionIndex {
         await this.#prune(name, slot, kind, value);
         continue;
       }
-      if (ended(e.d, now)) {
+      if (ended(e.d, now) || pastLifetime(this.#life, e.d.createdAt, e.d.lastUsedAt, now)) {
         await this.#dropIf(slot, e);
         continue;
       }
-      if (pastLifetime(this.#life, e.d.createdAt, e.d.lastUsedAt, now)) await this.#dropIf(slot, e);
       out.push(e.d.localId);
     }
     return out;

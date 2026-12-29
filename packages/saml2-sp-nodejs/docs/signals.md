@@ -60,9 +60,9 @@ import { CAEP_EVENTS, EVENT, RISC_EVENTS, SignalsReceiver } from 'saml2-sp-nodej
 
 new SignalsReceiver({
   transmitter, tls, onEndSessions,
-  // Ask for every CAEP and RISC type (the default asks for the eleven in DEFAULT_EVENTS_REQUESTED).
+  // Ask for every CAEP and RISC type (the default asks for the ten in DEFAULT_EVENTS_REQUESTED).
   eventsRequested: [...CAEP_EVENTS, ...RISC_EVENTS],
-  // End sessions on these (the default is DEFAULT_ENDING_EVENTS, eight types).
+  // End sessions on these (the default is DEFAULT_ENDING_EVENTS, five types).
   endOn: [EVENT.sessionRevoked, EVENT.accountDisabled, EVENT.accountPurged,
           EVENT.credentialCompromise, EVENT.sessionsRevoked, EVENT.riskLevelChange],
 });
@@ -70,6 +70,7 @@ new SignalsReceiver({
 
 - **`eventsRequested` is what the stream asks for when it is created.** The transmitter delivers what it supports of that (`receiver.stream.events_delivered`). An existing stream is updated with PATCH so it asks for event types that were missing, including `pep-policies-changed` when an embedded PEP wants policy events. A refused PATCH is logged and the receiver still starts; the PEP is told that event is excluded.
 - **`endOn` only decides which events end sessions.** Every delivered event reaches its handlers either way.
+- **`EXTENDED_ENDING_EVENTS`** is an opt-in list: the defaults, and also `credential-change`, `token-claims-change` and `identifier-changed`. Pass `endOn: EXTENDED_ENDING_EVENTS`, and add `EVENT.identifierChanged` to `eventsRequested`, to end a person's sessions when their credential, their claims or the identifier they were tracked by changes. [Session index and replay cache](token-cache.md) has the table.
 - **To end sessions only on some events of a type**, leave that type out of `endOn` and decide in a handler. For example, end the person's sessions on a `risk-level-change` only when its level is HIGH; see that event's section.
 
 ### Members every CAEP event may carry
@@ -113,13 +114,10 @@ signals.on(EVENT.sessionRevoked, (event) => {
 | Constant | `EVENT.credentialChange` |
 | Subject | complex: `user` |
 | Members | `credential_type` (required), e.g. `password`, `pin`, `x509`, `fido2-platform`, `fido2-roaming`, `fido-u2f`, `verifiable-credential`, `phone-voice`, `phone-sms`, `app`, or a URI of the transmitter's own (iya-sts: `urn:iya:sts:credential-type:kerberos-key`); `change_type` (required): `create`, `revoke`, `update` or `delete`; `friendly_name`; `x509_issuer`, `x509_serial`; `fido2_aaguid`; the four common ones |
-| Default | requested; **ends every local session of the person** (they sign in again with the new credential) |
+| Default | requested; ends nothing |
 
 ```ts
-// The sessions are already ended (credential-change is in DEFAULT_ENDING_EVENTS). To decide per
-// event instead, leave it out of endOn and act in a handler:
 signals.on(EVENT.credentialChange, async (event) => {
-  if (event.ended) return;
   const { credential_type, change_type } = event.payload as { credential_type: string; change_type: string };
   // A password changed elsewhere: ask the person to sign in again here too, but not mid-request.
   if (credential_type === 'password' && change_type !== 'create') {
@@ -135,7 +133,7 @@ signals.on(EVENT.credentialChange, async (event) => {
 | Constant | `EVENT.tokenClaimsChange` |
 | Subject | complex: `user` |
 | Members | `claims` (required): an object of the changed claims and their new values; the four common ones |
-| Default | requested; **ends every local session of the person** (the next sign-in carries the new claims) |
+| Default | requested; ends nothing |
 
 A SAML session holds the attributes from sign-in. This tells you they are out of date, for example a group membership or a role.
 
@@ -314,7 +312,7 @@ signals.on(EVENT.accountCredentialChangeRequired, async (event) => {
 | Constant | `EVENT.identifierChanged` |
 | Subject | the OLD identifier: `email` or `phone_number` |
 | Members | `new-value` (optional; **note the hyphen**, the only one in SSF), absent when the identifier was removed |
-| Default | requested; **ends every local session tracked under the old identifier** |
+| Default | not requested |
 
 ```ts
 signals.on(EVENT.identifierChanged, async (event) => {

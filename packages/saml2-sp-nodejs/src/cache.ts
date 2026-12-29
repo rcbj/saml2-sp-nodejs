@@ -201,28 +201,28 @@ export function openWith(key: Uint8Array | undefined, namespace: string, slot: s
 
 /** One minute: `lastUsedAt` is written back no more often than this. */
 export const LAST_USED_RESOLUTION_MS = 60_000;
-/** The default idle timeout: 24 hours. */
-export const DEFAULT_IDLE_TIMEOUT_MS = 24 * 3600_000;
+/** The default idle timeout: off. Set one (for example 24 h) with `idleTimeout`. */
+export const DEFAULT_IDLE_TIMEOUT_MS = 0;
 /** The default absolute lifetime: 30 days. */
 export const DEFAULT_ABSOLUTE_LIFETIME_MS = 30 * 24 * 3600_000;
 
 /** Lifetimes checked at every read. `0` turns one off. */
 export interface CacheLifetimes {
-  /** Milliseconds since the entry was last used. Default 24 hours; `0` = off. */
+  /** Milliseconds since the entry was last used; `0` = off. The session index's default is off. */
   idleTimeout?: number;
   /** Milliseconds since the entry was created. Default 30 days; `0` = off. */
   absoluteLifetime?: number;
 }
 
-export function lifetimesOf(o: CacheLifetimes = {}): Required<CacheLifetimes> {
+export function lifetimesOf(o: CacheLifetimes = {}, defaults: Required<CacheLifetimes> = { idleTimeout: DEFAULT_IDLE_TIMEOUT_MS, absoluteLifetime: DEFAULT_ABSOLUTE_LIFETIME_MS }): Required<CacheLifetimes> {
   const one = (v: number | undefined, d: number, name: string): number => {
     if (v === undefined) return d;
     if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) throw new Error(`${name} must be a number of milliseconds, 0 or more`);
     return v;
   };
   return {
-    idleTimeout: one(o.idleTimeout, DEFAULT_IDLE_TIMEOUT_MS, 'idleTimeout'),
-    absoluteLifetime: one(o.absoluteLifetime, DEFAULT_ABSOLUTE_LIFETIME_MS, 'absoluteLifetime'),
+    idleTimeout: one(o.idleTimeout, defaults.idleTimeout, 'idleTimeout'),
+    absoluteLifetime: one(o.absoluteLifetime, defaults.absoluteLifetime, 'absoluteLifetime'),
   };
 }
 

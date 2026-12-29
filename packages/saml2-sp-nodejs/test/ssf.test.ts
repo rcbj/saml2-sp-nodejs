@@ -117,8 +117,8 @@ describe('the Shared Signals receiver', () => {
 
     // CAEP session-revoked naming alice's first IdP session ends only L-a1.
     const j1 = set(stub, EVENT.sessionRevoked, { format: 'complex', user: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:alice' }, session: { format: 'opaque', id: 'IDP-A1' } });
-    // CAEP assurance-level-change about bob ends nothing; it is handed to the handler.
-    const j2 = set(stub, EVENT.assuranceLevelChange, { format: 'complex', user: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:bob' } }, { namespace: 'NIST-AAL', current_level: 'nist-aal1' });
+    // CAEP credential-change about bob ends nothing; it is handed to the handler.
+    const j2 = set(stub, EVENT.credentialChange, { format: 'complex', user: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:bob' } }, { credential_type: 'password', change_type: 'update' });
     await r.pollOnce();
     assert.deepEqual(ended, [['L-a1']]);
     assert.equal(seen.find((e) => e.jti === j2)?.ended, false);

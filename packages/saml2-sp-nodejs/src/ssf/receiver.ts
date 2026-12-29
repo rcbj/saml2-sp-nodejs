@@ -78,7 +78,7 @@ export interface SignalsReceiverOptions {
    * under a random key of its own). For several processes, a {@link StoreSessionIndex} over a shared store.
    */
   sessionIndex?: SessionIndex;
-  /** For the default index: milliseconds a tracked session may go unused. Default 24 hours; `0` = off. */
+  /** For the default index: milliseconds a tracked session may go unused. Default `0` (off), so a revocation always finds a session the application never touches. */
   idleTimeout?: number;
   /** For the default index: milliseconds a tracked session may live. Default 30 days; `0` = off. */
   absoluteLifetime?: number;
@@ -283,7 +283,7 @@ export class SignalsReceiver {
       const mine = all.find((s) => s?.delivery?.method === POLL_METHOD && s.stream_id);
       if (mine) return this.#withRequestedEvents(mine, endpoint);
     } else if (listed.status !== 404) {
-      throw new SamlError('ssf', `listing the streams at ${endpoint} answered ${listed.status}: ${JSON.stringify(listed.json).slice(0, 300)}`);
+      throw new SamlError('ssf', `listing the streams at ${endpoint} answered ${listed.status}`);
     }
     const created = await this.#call('POST', endpoint, {
       delivery: { method: POLL_METHOD },
@@ -292,7 +292,7 @@ export class SignalsReceiver {
     });
     const s = created.json as StreamConfig;
     if (created.status !== 200 && created.status !== 201 || !s?.stream_id) {
-      throw new SamlError('ssf', `creating a stream at ${endpoint} answered ${created.status}: ${JSON.stringify(created.json).slice(0, 300)}`);
+      throw new SamlError('ssf', `creating a stream at ${endpoint} answered ${created.status}`);
     }
     return s;
   }
@@ -316,7 +316,7 @@ export class SignalsReceiver {
         if (!updated.delivery && found.delivery) updated.delivery = found.delivery;
         return updated;
       }
-      this.#o.log.error(`ssf: adding ${added} to stream ${found.stream_id} answered ${patched.status}: ${JSON.stringify(patched.json).slice(0, 300)}`);
+      this.#o.log.error(`ssf: adding ${added} to stream ${found.stream_id} answered ${patched.status}`);
     } catch (err) {
       this.#o.log.error(`ssf: adding ${added} to stream ${found.stream_id} failed: ${(err as Error).message}`);
     }
@@ -425,7 +425,7 @@ export class SignalsReceiver {
     if (r.status !== 200) {
       this.#ack.unshift(...ack);
       Object.assign(this.#errs, setErrs);
-      throw new SamlError('ssf', `the poll answered ${r.status}: ${JSON.stringify(r.json).slice(0, 300)}`);
+      throw new SamlError('ssf', `the poll answered ${r.status}`);
     }
     const body = (r.json ?? {}) as { sets?: Record<string, string>; moreAvailable?: boolean };
     for (const [jti, token] of Object.entries(body.sets ?? {})) {
@@ -582,9 +582,10 @@ export class SignalsReceiver {
   }
 
   async #forget(localId: string): Promise<void> {
-    const record = typeof this.#index.take === 'function' ? await this.#index.take(localId) : undefined;
+    const record = typeof this.#index.takeAsync === 'function' ? await this.#index.takeAsync(localId)
+      : typeof this.#index.take === 'function' ? this.#index.take(localId) : undefined;
     if (!record) {
-      if (typeof this.#index.take !== 'function') await this.#index.remove(localId);
+      if (typeof this.#index.take !== 'function' && typeof this.#index.takeAsync !== 'function') await this.#index.remove(localId);
       return;
     }
     if (!this.#addSubjects) return;
@@ -646,7 +647,7 @@ export class SignalsReceiver {
           unexpected = false;
           line = `ssf: ${what} an ${call.format} subject on stream ${streamId} was refused (403; the transmitter may know no active session for it yet); not retried`;
         } else {
-          line = `ssf: ${what} an ${call.format} subject on stream ${streamId} answered ${reply.status}: ${JSON.stringify(reply.json).slice(0, 300)}`;
+          line = `ssf: ${what} an ${call.format} subject on stream ${streamId} answered ${reply.status}`;
         }
       } catch (err) {
         line = `ssf: ${what} an ${call.format} subject on stream ${streamId} failed: ${(err as Error).message}`;
