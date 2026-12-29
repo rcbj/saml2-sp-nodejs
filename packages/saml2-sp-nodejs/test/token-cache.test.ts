@@ -615,7 +615,7 @@ describe('token cache: key errors, unknown kids, versions, shared instances, evi
     assert.equal(store.size, 0, 'a malformed envelope deletes');
   });
 
-  it('C2: an unknown kid is a miss that keeps the entry; the process that knows the kid still reads it', async () => {
+  it('C2: an unknown kid keeps the entry: contains() is false, lookups and takeAsync() throw, the process that knows the kid still reads it', async () => {
     const store = new MemorySessionStore();
     const k1 = randomBytes(32);
     const k2 = randomBytes(32);
@@ -624,8 +624,9 @@ describe('token cache: key errors, unknown kids, versions, shared instances, evi
     const b = new StoreSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', ik) });
     await a.add({ localId: 'L-k2', person: 'urn:uuid:k2', idpSession: 'S-k2' });
     assert.equal(await b.containsAsync('L-k2'), false);
-    assert.deepEqual(await b.byPerson('urn:uuid:k2'), []);
-    assert.deepEqual(await b.byIdpSession('S-k2'), []);
+    await assert.rejects(b.byPerson('urn:uuid:k2'), CacheKeyUnavailableError, 'a lookup reports the miss, not "no rows"');
+    await assert.rejects(b.byIdpSession('S-k2'), CacheKeyUnavailableError);
+    await assert.rejects(b.takeAsync('L-k2'), CacheKeyUnavailableError, 'takeAsync keeps the row and throws');
     assert.equal(store.size, 1, 'the entry survives');
     assert.equal(await a.containsAsync('L-k2'), true);
     assert.deepEqual(await a.byPerson('urn:uuid:k2'), ['L-k2'], 'and its membership');
@@ -766,8 +767,13 @@ describe('token cache: redaction', () => {
   it('the resolved configuration never prints its private keys', () => {
     const config = resolveConfig({ entityId: 'https://sp', acsUrl: 'https://sp/acs', privateKey: SP_KEY, certificate: SP_CERT, idpMetadata: idpMetadata() });
     assert.match(config.privateKeyPem, /PRIVATE KEY/, 'still readable by name');
-    const text = everything(config) + JSON.stringify({ ...config });
-    assert.ok(!text.includes('PRIVATE KEY'), 'no PEM private key in inspect, JSON, String or a spread');
+    assert.ok(!everything(config).includes('PRIVATE KEY'), 'no PEM private key in inspect, JSON or String');
+    assert.match(JSON.stringify(config), /"privateKeyPem":"\[redacted\]"/);
+    // As on develop: the members stay enumerable, so a spread or Object.keys still carries them.
+    const spread = { ...config };
+    assert.match(spread.privateKeyPem, /PRIVATE KEY/);
+    assert.ok(Object.keys(config).includes('privateKeyPem'));
+    assert.equal(Object.keys(config).includes('toJSON'), false, 'the redaction itself is not copied by a spread');
   });
 
   it('the indexes and stores print a size, never a session', async () => {
@@ -786,5 +792,240 @@ describe('token cache: redaction', () => {
     memory.add({ localId: 'L-1', person: 'urn:uuid:d' });
     memory.destroy();
     assert.equal(memory.size, 0);
+  });
+});
+
+describe('token cache: review fixes', () => {
+  let t: Transmitter;
+  before(async () => { t = await startTransmitter(); });
+  after(async () => { await t.close(); });
+  const user = (person: string) => ({ format: 'iss_sub', iss: t.url, sub: `urn:uuid:${person}` });
+  const receiver = (sessionIndex: StoreSessionIndex | MemorySessionIndex, ended: string[], extra: object = {}) =>
+    new SignalsReceiver({ transmitter: t.url, sessionIndex, onEndSessions: (ids) => { ended.push(...ids); }, pollIntervalMs: 60_000, addSubjects: false, log: quiet, ...extra });
+
+  it('S1: a process that holds only k1 does not acknowledge an event for a row under k2; the one that holds k2 applies and acknowledges it', async () => {
+    const store = new MemorySessionStore();
+    const k1 = randomBytes(32);
+    const k2 = randomBytes(32);
+    const ik = randomBytes(32);
+    const a = new StoreSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2 }, 'k2', ik) });
+    const b = new StoreSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', ik) });
+    await a.add({ localId: 'L-s1', person: 'urn:uuid:s1' });
+    const endedA: string[] = [];
+    const endedB: string[] = [];
+    const rb = receiver(b, endedB);
+    await rb.start();
+    rb.stop();
+    const jti = queueSet(t, EVENT.accountDisabled, user('s1'));
+    await rb.pollOnce();
+    await rb.pollOnce();
+    assert.ok(t.queue.has(jti), 'B neither acknowledged it nor reported it');
+    assert.equal(t.acked.includes(jti), false);
+    assert.equal(jti in t.setErrs, false, 'not in setErrs, which the transmitter drops');
+    assert.deepEqual(endedB, []);
+    assert.equal(store.size, 1);
+    const ra = receiver(a, endedA);
+    await ra.start();
+    ra.stop();
+    await ra.pollOnce();
+    await ra.pollOnce();
+    assert.deepEqual(endedA, ['L-s1']);
+    assert.ok(t.acked.includes(jti) && !t.queue.has(jti), 'A applied and acknowledged it');
+    assert.equal(store.size, 0);
+  });
+
+  it('S1: a store error is neither acknowledged nor reported, and the redelivery is applied', async () => {
+    const inner = new MemorySessionStore();
+    let broken = true;
+    const store = {
+      get: (s: string) => inner.get(s), set: (s: string, e: never) => inner.set(s, e), delete: (s: string) => inner.delete(s),
+      compareAndSet: (s: string, v: string | undefined, n: never) => inner.compareAndSet(s, v, n),
+      addMember: (n: string, m: string) => inner.addMember(n, m), removeMember: (n: string, m: string) => inner.removeMember(n, m),
+      members: (n: string) => {
+        if (broken) throw new Error('store connection reset');
+        return inner.members(n);
+      },
+    };
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
+    broken = false;
+    await index.add({ localId: 'L-se', person: 'urn:uuid:se' });
+    broken = true;
+    const ended: string[] = [];
+    const r = receiver(index, ended);
+    await r.start();
+    r.stop();
+    const jti = queueSet(t, EVENT.accountDisabled, user('se'));
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.ok(t.queue.has(jti));
+    assert.equal(jti in t.setErrs, false);
+    broken = false;
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-se']);
+    assert.ok(t.acked.includes(jti));
+  });
+
+  it('S1: a redelivered SET that was already applied is acknowledged and not applied again', async () => {
+    const index = new MemorySessionIndex();
+    const ended: string[] = [];
+    const r = receiver(index, ended);
+    await r.start();
+    r.stop();
+    index.add({ localId: 'L-d1', person: 'urn:uuid:dup' });
+    const jti = queueSet(t, EVENT.accountDisabled, user('dup'));
+    const token = t.queue.get(jti)!;
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-d1']);
+    // The transmitter did not see the acknowledgement and delivers it again; a new session of the person
+    // signed in meanwhile must not be ended by the old event.
+    index.add({ localId: 'L-d2', person: 'urn:uuid:dup' });
+    t.queue.set(jti, token);
+    const acked = t.acked.filter((j) => j === jti).length;
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-d1'], 'not applied twice');
+    assert.equal(t.acked.filter((j) => j === jti).length, acked + 1, 'acknowledged again');
+    assert.equal(index.contains('L-d2'), true);
+  });
+
+  it('S2: an account event with a complex subject {user, session} ends every session of the user, not only that session', async () => {
+    const index = new MemorySessionIndex();
+    const ended: string[] = [];
+    const r = receiver(index, ended);
+    await r.start();
+    r.stop();
+    index.add({ localId: 'L-u1', person: 'urn:uuid:cx', idpSession: 'IDP-cx-1' });
+    index.add({ localId: 'L-u2', person: 'urn:uuid:cx', idpSession: 'IDP-cx-2' });
+    index.add({ localId: 'L-other', person: 'urn:uuid:someone', idpSession: 'IDP-o' });
+    queueSet(t, EVENT.accountDisabled, { format: 'complex', user: user('cx'), session: { format: 'opaque', id: 'IDP-cx-1' } });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended.sort(), ['L-u1', 'L-u2']);
+    // session-revoked is still narrowed to the session it names.
+    ended.length = 0;
+    index.add({ localId: 'L-u3', person: 'urn:uuid:cx', idpSession: 'IDP-cx-3' });
+    index.add({ localId: 'L-u4', person: 'urn:uuid:cx', idpSession: 'IDP-cx-4' });
+    queueSet(t, EVENT.sessionRevoked, { format: 'complex', user: user('cx'), session: { format: 'opaque', id: 'IDP-cx-3' } });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-u3']);
+  });
+});
+
+describe('token cache: review fixes, stores', () => {
+  it('S3: at the bound an expired entry goes before a live one, even when it is not the oldest, without decrypting', () => {
+    mock.timers.enable({ apis: ['Date'], now: Date.parse('2027-03-01T00:00:00Z') });
+    try {
+      const index = new MemorySessionIndex(3);
+      index.add({ localId: 'L-oldest-live', person: 'urn:uuid:a' });
+      index.add({ localId: 'L-expiring', person: 'urn:uuid:b', expiresAt: new Date(Date.now() + MINUTE) });
+      index.add({ localId: 'L-live', person: 'urn:uuid:c' });
+      mock.timers.tick(2 * MINUTE);
+      const spy = mock.method(crypto, 'createDecipheriv');
+      syncBuiltinESMExports();
+      try {
+        index.add({ localId: 'L-new', person: 'urn:uuid:d' });
+        assert.equal(spy.mock.callCount(), 0, 'no decrypt');
+      } finally {
+        spy.mock.restore();
+        syncBuiltinESMExports();
+      }
+      assert.equal(index.size, 3);
+      assert.equal(index.contains('L-oldest-live'), true, 'the oldest live session stays');
+      assert.equal(index.contains('L-live'), true);
+      assert.equal(index.contains('L-new'), true);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('S3: when a live entry has to go, onEvict is told its local id so the application ends that session', () => {
+    const evicted: string[] = [];
+    const index = new MemorySessionIndex(2, { onEvict: (id) => evicted.push(id) });
+    index.add({ localId: 'L-1', person: 'urn:uuid:1' });
+    index.add({ localId: 'L-2', person: 'urn:uuid:2' });
+    index.add({ localId: 'L-3', person: 'urn:uuid:3' });
+    assert.deepEqual(evicted, ['L-1']);
+    assert.deepEqual(index.byPerson('urn:uuid:1'), []);
+  });
+
+  it('S4: an envelope whose base64url is padded, outside the alphabet or not canonical is malformed and deleted', async () => {
+    for (const change of [(t: string) => `${t}=`, (t: string) => `${t.slice(0, 4)}+${t.slice(5)}`, (t: string) => ` ${t}`]) {
+      const store = new MemorySessionStore();
+      const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
+      await index.add({ localId: 'L-b64', person: 'urn:uuid:b64' });
+      const [slot, e] = store.entries()[0]!;
+      const env = e.value as { ct: string; nonce: string };
+      store.set(slot, { ...e, value: { ...e.value, ct: change(env.ct) } as never });
+      assert.equal(await index.containsAsync('L-b64'), false, change.toString());
+      assert.equal(store.size, 0);
+    }
+    // Non-canonical trailing bits: a 17-byte ct is 23 characters with 2 spare bits, so flipping the
+    // last character's lowest bit decodes to the same bytes, yet is not what was written.
+    const key = { kid: 'k1', key: randomBytes(32) };
+    const env = seal(key, 'ns', 's', Buffer.from('x'));
+    assert.equal(env.ct.length, 23);
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const tweaked = env.ct.slice(0, -1) + alphabet[alphabet.indexOf(env.ct.at(-1)!) ^ 1]!;
+    assert.ok(Buffer.from(tweaked, 'base64url').equals(Buffer.from(env.ct, 'base64url')), 'the same bytes');
+    assert.equal(openWith(key.key, 'ns', 's', { ...env, ct: tweaked }), undefined);
+    assert.equal(openWith(key.key, 'ns', 's', env)?.toString(), 'x');
+  });
+
+  it('add links the membership before the write: a failure after the write still leaves the session findable', async () => {
+    const inner = new MemorySessionStore();
+    let written = false;
+    let failed = false;
+    const store = {
+      get: (s: string) => inner.get(s), set: (s: string, e: never) => inner.set(s, e), delete: (s: string) => inner.delete(s),
+      compareAndSet: (s: string, v: string | undefined, n: never) => {
+        const ok = inner.compareAndSet(s, v, n);
+        if (ok && n) written = true;
+        return ok;
+      },
+      addMember: (n: string, m: string) => {
+        if (written && !failed) {
+          failed = true;
+          throw new Error('connection lost');
+        }
+        inner.addMember(n, m);
+      },
+      removeMember: (n: string, m: string) => inner.removeMember(n, m), members: (n: string) => inner.members(n),
+    };
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
+    await assert.rejects(index.add({ localId: 'L-link', person: 'urn:uuid:link' }), /connection lost/);
+    assert.deepEqual(await index.byPerson('urn:uuid:link'), ['L-link'], 'a revocation still finds it');
+  });
+
+  it('remove and takeAsync throw when every compare-and-set attempt loses', async () => {
+    const inner = new MemorySessionStore();
+    let lose = false;
+    const store = {
+      get: (s: string) => inner.get(s), set: (s: string, e: never) => inner.set(s, e), delete: (s: string) => inner.delete(s),
+      compareAndSet: (s: string, v: string | undefined, n: never) => (lose ? false : inner.compareAndSet(s, v, n)),
+      addMember: (n: string, m: string) => inner.addMember(n, m), removeMember: (n: string, m: string) => inner.removeMember(n, m), members: (n: string) => inner.members(n),
+    };
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
+    await index.add({ localId: 'L-lose', person: 'urn:uuid:lose' });
+    lose = true;
+    await assert.rejects(index.remove('L-lose'), /every attempt/);
+    await assert.rejects(index.takeAsync('L-lose'), /every attempt/);
+    lose = false;
+    assert.equal(await index.containsAsync('L-lose'), true, 'nothing was removed');
+  });
+
+  it('the replay cache accepts a key provider that answers with a thenable that is not a Promise', async () => {
+    const keys = staticKeys();
+    const thenable = <T>(v: T) => ({ then: (ok: (x: T) => unknown) => ok(v) });
+    const provider = { current: () => keys.current(), byId: (k: string) => keys.byId(k), indexKey: () => thenable(keys.indexKey()) as never };
+    const seen: string[] = [];
+    const inner = new MemoryReplayCache();
+    const cache = new HashedReplayCache({ checkAndRecord: (id, u) => { seen.push(id); return inner.checkAndRecord(id, u); } }, provider);
+    const until = new Date(Date.now() + HOUR);
+    assert.equal(await cache.checkAndRecord('idp thenable-1', until), false);
+    assert.equal(await cache.checkAndRecord('idp thenable-1', until), true);
+    assert.ok(seen.includes(slotKeyWith(keys.indexKey(), 'idp thenable-1')), 'the keyed slot was recorded');
   });
 });

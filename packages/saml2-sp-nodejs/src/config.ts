@@ -143,6 +143,26 @@ export interface ResolvedConfig {
 
 const looksLikePem = (v: string) => v.includes('-----BEGIN ');
 
+const PRIVATE_KEY_MEMBERS = ['privateKeyPem', 'ssfClientKey'] as const;
+
+/**
+ * The two PEM private keys stay ordinary enumerable members (so `{ ...config }` and every reader are
+ * as before), and util.inspect and JSON.stringify of the configuration show `[redacted]` in their place.
+ * The two methods are non-enumerable, so a spread does not copy them.
+ */
+function redactPrivateKeys(config: ResolvedConfig): void {
+  const view = (): Record<string, unknown> => {
+    const copy: Record<string, unknown> = { ...config };
+    for (const name of PRIVATE_KEY_MEMBERS) if (name in copy) copy[name] = '[redacted]';
+    return copy;
+  };
+  Object.defineProperty(config, 'toJSON', { value: view, enumerable: false });
+  Object.defineProperty(config, Symbol.for('nodejs.util.inspect.custom'), {
+    value: (depth: number, options: object, inspect: (v: unknown, o: object) => string) => inspect(view(), options),
+    enumerable: false,
+  });
+}
+
 function material(value: string, baseDir: string, what: string): string {
   if (looksLikePem(value)) return value;
   const path = isAbsolute(value) ? value : resolve(baseDir, value);
@@ -266,11 +286,7 @@ export function resolveConfig(config: SamlConfig, baseDir = process.cwd()): Reso
   }
   const pep = pepSection(config, baseDir, out.idpCa);
   if (pep) out.pep = pep;
-  // The two PEM private keys are kept off the enumerable properties, so util.inspect, JSON.stringify
-  // and a spread of the configuration never carry them.
-  for (const name of ['privateKeyPem', 'ssfClientKey'] as const) {
-    if (name in out) Object.defineProperty(out, name, { value: out[name], enumerable: false, writable: false, configurable: false });
-  }
+  redactPrivateKeys(out);
   return out;
 }
 

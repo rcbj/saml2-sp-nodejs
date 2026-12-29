@@ -187,6 +187,17 @@ export function seal(key: CacheKey, namespace: string, slot: string, plaintext: 
   return { v: 1, kid: key.kid, nonce: nonce.toString('base64url'), ct: ct.toString('base64url') };
 }
 
+/**
+ * Base64url without padding, decoded strictly: only `A-Z a-z 0-9 - _`, and the bytes must encode back
+ * to the same text. Node's decoder skips anything else, so a changed character could otherwise decode to
+ * the same bytes. Undefined for anything else, which makes the envelope malformed.
+ */
+export function strictBase64url(text: string): Buffer | undefined {
+  if (typeof text !== 'string' || !/^[A-Za-z0-9_-]*$/.test(text)) return undefined;
+  const bytes = Buffer.from(text, 'base64url');
+  return bytes.toString('base64url') === text ? bytes : undefined;
+}
+
 /** Whether `value` has an envelope's shape. A legacy plaintext entry does not. */
 export function isEnvelope(value: unknown): value is Envelope {
   const e = value as Envelope;
@@ -200,9 +211,9 @@ export function isEnvelope(value: unknown): value is Envelope {
 export function openWith(key: Uint8Array | undefined, namespace: string, slot: string, env: Envelope): Buffer | undefined {
   if (!key) return undefined;
   try {
-    const nonce = Buffer.from(env.nonce, 'base64url');
-    const all = Buffer.from(env.ct, 'base64url');
-    if (nonce.length !== 12 || all.length < 16) return undefined;
+    const nonce = strictBase64url(env.nonce);
+    const all = strictBase64url(env.ct);
+    if (!nonce || !all || nonce.length !== 12 || all.length < 16) return undefined;
     const decipher = createDecipheriv('aes-256-gcm', key, nonce);
     decipher.setAAD(aadFor(namespace, slot, env.kid));
     decipher.setAuthTag(all.subarray(all.length - 16));

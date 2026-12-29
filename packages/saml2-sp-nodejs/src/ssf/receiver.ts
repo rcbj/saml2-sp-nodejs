@@ -41,6 +41,8 @@ export function trimTrailingSlashes(s: string): string {
 }
 
 const POLL_METHOD = 'urn:ietf:rfc:8936';
+/** How many applied jtis the receiver remembers, to acknowledge a redelivery without applying it again. */
+const APPLIED_MAX = 10_000;
 
 /** One verified event, as handed to the application. */
 export interface SignalEvent {
@@ -429,17 +431,39 @@ export class SignalsReceiver {
     }
     const body = (r.json ?? {}) as { sets?: Record<string, string>; moreAvailable?: boolean };
     for (const [jti, token] of Object.entries(body.sets ?? {})) {
+      // Already applied (an acknowledgement that did not arrive): acknowledged again, not applied twice.
+      if (this.#applied.has(jti)) {
+        this.#ack.push(jti);
+        continue;
+      }
       try {
         await this.#handle(jti, token);
+        this.#remember(jti);
         this.#ack.push(jti);
       } catch (err) {
-        // RFC 8936 section 2.4: a SET the receiver could not accept is reported, not acknowledged.
-        const description = (err as Error).message;
-        this.#o.log.warn(`ssf: SET ${jti} refused: ${description}`);
-        this.#errs[jti] = { err: err instanceof SamlError && err.code === 'signature' ? 'invalid_key' : 'invalid_request', description };
+        if (err instanceof SamlError && (err.code === 'signature' || err.code === 'validation')) {
+          // RFC 8936 section 2.4: a SET the receiver could not accept is reported, not acknowledged.
+          const description = err.message;
+          this.#o.log.warn(`ssf: SET ${jti} refused: ${description}`);
+          this.#errs[jti] = { err: err.code === 'signature' ? 'invalid_key' : 'invalid_request', description };
+        } else {
+          // The SET is valid but could not be applied (a store or key error, a row this process cannot
+          // read). Neither acknowledged nor reported, so the transmitter delivers it again: a SET in
+          // setErrs is dropped, and an acknowledged one is gone.
+          const code = err instanceof SamlError ? err.code : 'error';
+          this.#o.log.warn(`ssf: SET ${jti} not applied yet (${code}); it will be delivered again`);
+        }
       }
     }
     return !!body.moreAvailable;
+  }
+
+  /** The jtis applied, newest last, at most {@link APPLIED_MAX}. */
+  readonly #applied = new Set<string>();
+
+  #remember(jti: string): void {
+    this.#applied.add(jti);
+    if (this.#applied.size > APPLIED_MAX) this.#applied.delete(this.#applied.values().next().value!);
   }
 
   async #handle(jti: string, token: string): Promise<void> {
@@ -496,15 +520,14 @@ export class SignalsReceiver {
   }
 
   /**
-   * The local sessions an event names. A session event with an IdP session names only the local
-   * sessions started from it; otherwise every local session of the person (by subject, then email).
+   * The local sessions an event names. Only CAEP session-revoked is narrowed by an IdP session: it
+   * names the local sessions started from that session. Every other event is about the person, so a
+   * complex subject's `session` does not narrow it: every local session of the person (by subject,
+   * then email).
    */
   async #sessionsFor(type: string, subject: SubjectRef): Promise<string[]> {
     if (type === EVENT.verification || type === EVENT.streamUpdated) return [];
-    if (subject.idpSession) {
-      const found = await this.#index.byIdpSession(subject.idpSession);
-      if (found.length || type === EVENT.sessionRevoked) return found;
-    }
+    if (type === EVENT.sessionRevoked && subject.idpSession) return this.#index.byIdpSession(subject.idpSession);
     if (subject.person) return this.#index.byPerson(subject.person);
     if (subject.email) return this.#index.byEmail(subject.email);
     return [];

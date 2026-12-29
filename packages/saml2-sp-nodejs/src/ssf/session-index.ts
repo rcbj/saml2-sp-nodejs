@@ -13,6 +13,7 @@
 // email, IdP session) is a hint: every entry it names is opened and checked before it is answered.
 
 import { randomBytes } from 'node:crypto';
+import { CacheKeyUnavailableError } from '../errors.ts';
 import type { SamlLogin } from '../response.ts';
 import {
   DEFAULT_ABSOLUTE_LIFETIME_MS, LAST_USED_RESOLUTION_MS, askProvider, RandomCacheKeyProvider, isEnvelope, lifetimesOf, openWith, pastLifetime, seal, slotKeyWith,
@@ -65,6 +66,13 @@ const INDEX_LIFETIMES: Required<CacheLifetimes> = { idleTimeout: 0, absoluteLife
 export interface SessionIndexOptions extends CacheLifetimes {
   /** The namespace in every entry's authenticated data. Default `saml2-sp/session-index`. */
   namespace?: string;
+  /**
+   * {@link MemorySessionIndex} only: called with a session's local id when the index is full of live
+   * sessions and has to forget one. That session can no longer be found by a revocation, so end it in
+   * the application's session store too. Without it, nothing is decrypted to evict; `contains()` (and
+   * `decideSession()`) then answer false for the forgotten session.
+   */
+  onEvict?: (localId: string) => void;
 }
 
 /** What an entry holds once opened. Times are milliseconds since the epoch. */
@@ -135,7 +143,9 @@ function describe(name: string, detail: string): Record<string | symbol, () => s
 }
 
 /**
- * One process's memory, bounded: when it is full the oldest session goes. Every entry is sealed
+ * One process's memory, bounded: when it is full, sessions past their lifetimes go first, then the
+ * oldest live one (see `onEvict`). Neither is decrypted to decide: each slot keeps its deadline (a
+ * time, no identifier) beside its envelope. Every entry is sealed
  * under a random key made when the index is built and never leaving it; every key is a slot key.
  * `absoluteLifetime` (default 30 days) and `idleTimeout` (default off) are checked at every read, and an
  * entry past either is deleted there. `lastUsedAt` is written back by {@link contains} at most once a minute.
@@ -143,7 +153,10 @@ function describe(name: string, detail: string): Record<string | symbol, () => s
 export class MemorySessionIndex implements SessionIndex {
   // Each slot's envelope, and beside it the names of the sets it is in: HMACs, no identifier. The Map's
   // order is the insertion order, so the oldest is evicted in O(1) and without opening anything.
-  readonly #entries = new Map<string, { env: Envelope; sets: string[] }>();
+  readonly #entries = new Map<string, { env: Envelope; sets: string[]; deadline: number }>();
+  /** No entry's deadline is earlier than this; a sweep for expired entries runs only once it has passed. */
+  #nextDeadline = Infinity;
+  readonly #onEvict: ((localId: string) => void) | undefined;
   readonly #sets = new Map<string, Set<string>>();
   readonly #keys = new RandomCacheKeyProvider();
   readonly #max: number;
@@ -154,10 +167,30 @@ export class MemorySessionIndex implements SessionIndex {
     this.#max = max;
     this.#life = lifetimesOf(options, INDEX_LIFETIMES);
     this.#ns = options.namespace ?? DEFAULT_NAMESPACE;
+    this.#onEvict = options.onEvict;
   }
 
   #slot(localId: string): string {
     return slotKeyWith(this.#keys.indexKey(), localId);
+  }
+
+  /** When an entry stops being a session: its own end, its absolute lifetime, or its idle timeout. */
+  #deadline(d: EntryData): number {
+    let t = d.expiresAt ?? Infinity;
+    if (this.#life.absoluteLifetime > 0) t = Math.min(t, d.createdAt + this.#life.absoluteLifetime);
+    if (this.#life.idleTimeout > 0) t = Math.min(t, d.lastUsedAt + this.#life.idleTimeout);
+    return t;
+  }
+
+  /** At the bound: every entry past its deadline goes, from the plaintext deadlines only. */
+  #sweep(now: number): void {
+    if (now < this.#nextDeadline) return;
+    let next = Infinity;
+    for (const [slot, e] of [...this.#entries]) {
+      if (e.deadline <= now) this.#drop(slot);
+      else next = Math.min(next, e.deadline);
+    }
+    this.#nextDeadline = next;
   }
 
   /** The slot's entry, opened. One whose tag does not authenticate, or that is malformed, is dropped. */
@@ -173,7 +206,9 @@ export class MemorySessionIndex implements SessionIndex {
 
   #write(slot: string, d: EntryData): void {
     const sets = memberships(d).map(([kind, value]) => setName(this.#keys.indexKey(), kind, value));
-    this.#entries.set(slot, { env: seal(this.#keys.current(), this.#ns, slot, Buffer.from(JSON.stringify(d), 'utf8')), sets });
+    const deadline = this.#deadline(d);
+    this.#nextDeadline = Math.min(this.#nextDeadline, deadline);
+    this.#entries.set(slot, { env: seal(this.#keys.current(), this.#ns, slot, Buffer.from(JSON.stringify(d), 'utf8')), sets, deadline });
     for (const name of sets) {
       let set = this.#sets.get(name);
       if (!set) this.#sets.set(name, (set = new Set()));
@@ -198,8 +233,18 @@ export class MemorySessionIndex implements SessionIndex {
     const d = dataFrom(session, Date.now());
     const slot = this.#slot(d.localId);
     this.#drop(slot);
-    // The bound is kept at the insert: the oldest goes, O(1) each, without opening it.
-    while (this.#entries.size >= this.#max) this.#drop(this.#entries.keys().next().value!);
+    // The bound is kept at the insert: expired entries first, then the oldest live one.
+    if (this.#entries.size >= this.#max) this.#sweep(d.createdAt);
+    while (this.#entries.size >= this.#max) {
+      const oldest = this.#entries.keys().next().value!;
+      if (this.#onEvict) {
+        const live = this.#open(oldest);
+        this.#drop(oldest);
+        if (live) this.#onEvict(live.localId);
+      } else {
+        this.#drop(oldest);
+      }
+    }
     this.#write(slot, d);
   }
 
@@ -220,7 +265,8 @@ export class MemorySessionIndex implements SessionIndex {
     if (now - d.lastUsedAt >= LAST_USED_RESOLUTION_MS) {
       // Rewritten in place: the Map keeps the slot's position, so use does not change the eviction order.
       const sets = this.#entries.get(slot)!.sets;
-      this.#entries.set(slot, { env: seal(this.#keys.current(), this.#ns, slot, Buffer.from(JSON.stringify({ ...d, lastUsedAt: now }), 'utf8')), sets });
+      const next = { ...d, lastUsedAt: now };
+      this.#entries.set(slot, { env: seal(this.#keys.current(), this.#ns, slot, Buffer.from(JSON.stringify(next), 'utf8')), sets, deadline: this.#deadline(next) });
     }
     return true;
   }
@@ -522,8 +568,11 @@ export class StoreSessionIndex implements SessionIndex {
     for (let i = 0; i < CAS_ATTEMPTS; i++) {
       const old = await this.#read(slot);
       const next: StoredEntry = { version: nextVersion(old?.version), value: await this.#value(slot, d) };
+      // Linked BEFORE the write, so a crash between the two leaves at most a membership naming an empty
+      // slot (pruned later), never a session no lookup can find; and again after it, in case a lookup
+      // pruned the membership while the slot was still empty.
+      await this.#link(slot, d);
       if (await this.#cas(slot, old?.version, next)) {
-        // Linked after the write: until then a lookup does not see this session, as if it ran first.
         await this.#link(slot, d);
         if (old?.d) {
           for (const [kind, value] of memberships(old.d)) {
@@ -548,6 +597,7 @@ export class StoreSessionIndex implements SessionIndex {
         return;
       }
     }
+    throw new Error('the session index changed under every attempt to remove a session');
   }
 
   async containsAsync(localId: string): Promise<boolean> {
@@ -571,13 +621,15 @@ export class StoreSessionIndex implements SessionIndex {
     for (let i = 0; i < CAS_ATTEMPTS; i++) {
       const e = await this.#read(slot);
       if (!e) return undefined;
+      // A kid this process does not hold: the row is kept, and the caller is told rather than handed
+      // "nothing tracked".
+      if (!e.d) throw new CacheKeyUnavailableError();
       if (await this.#cas(slot, e.version, undefined)) {
-        if (!e.d) return undefined;
         await this.#unlink(slot, e.d);
         return e.d.localId === localId ? trackedOf(e.d) : undefined;
       }
     }
-    return undefined;
+    throw new Error('the session index changed under every attempt to take a session');
   }
 
   /**
@@ -596,7 +648,9 @@ export class StoreSessionIndex implements SessionIndex {
     const out: string[] = [];
     for (const slot of await this.#store.members(name)) {
       const e = await this.#read(slot);
-      if (e && !e.d) continue; // a miss that keeps the entry keeps its membership too
+      // A row under a kid this process does not hold: not "no rows". The lookup fails, keeping the row
+      // and its membership, so a revocation is retried rather than acknowledged as matching nobody.
+      if (e && !e.d) throw new CacheKeyUnavailableError();
       if (!e?.d || e.d[FIELD[kind]] !== value) {
         await this.#prune(name, slot, kind, value);
         continue;
