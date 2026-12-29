@@ -21,7 +21,8 @@ import { contentCiphers, decryptElement, ECDH_ES, keyMethodsFor } from '../src/e
 import { DECRYPTION_FAILED, SamlError } from '../src/index.ts';
 import { readIdpMetadata } from '../src/metadata.ts';
 import { verifySigned } from '../src/signature.ts';
-import { SUPPORTED_JWS_ALGS, verifyCompactJws, type Jwk } from '../src/ssf/jws.ts';
+import { SUPPORTED_JWS_ALGS, verifyCompactJws, type Jwk, type Spec } from '../src/ssf/jws.ts';
+import { standardJose } from '../src/crypto/standard-jose.ts';
 import { DIGEST_METHODS, SIGNATURE_METHODS } from '../src/xml-algorithms.ts';
 import { parseXml, pemBody } from '../src/xml.ts';
 import { decryptNow } from '../src/crypto/standard-xmlenc.ts';
@@ -39,6 +40,9 @@ const XENC11 = 'http://www.w3.org/2009/xmlenc11#';
 const IYA_ROWS: readonly (readonly [Family, string, string])[] = [
   ['jws', 'ES256K', 'jose'],
   ['jws', 'EdDSA/Ed448', 'jose'],
+  ['jws', 'ML-DSA-44', 'jose'],
+  ['jws', 'ML-DSA-65', 'jose'],
+  ['jws', 'ML-DSA-87', 'jose'],
   ['jws', 'SLH-DSA-SHA2-128s', 'jose'],
   ['jws', 'SLH-DSA-SHAKE-128s', 'jose'],
   ['jws', 'ML-DSA-44-ES256', 'jose'],
@@ -106,6 +110,20 @@ describe('the algorithm table', () => {
     assert.throws(() => providerOf('jws', 'HS256'), /no provider/);
     assert.throws(() => providerOf('xmldsig', 'http://www.w3.org/2000/09/xmldsig#rsa-sha1'), /no provider/);
     assert.throws(() => providerOf('xmlenc-key', `${XENC}rsa-1_5`), /no provider/);
+  });
+
+  it('has jose verify the ML-DSA vectors, so moving those rows waits only on Node', async () => {
+    for (const alg of ['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87']) {
+      for (const [file, expect] of [[alg, true], [`${alg}--wrong-key`, false]] as const) {
+        const v = read(`sig-interop/jws/${file}.json`) as JwsVector;
+        const [h, p, s] = v.token.split('.') as [string, string, string];
+        const answer = await standardJose.verify({
+          token: v.token, alg, spec: { family: 'pq', type: alg.toLowerCase(), oid: '', pub: 0, sig: 0 } as Spec, jwk: v.jwks.keys[0]!,
+          data: Buffer.from(`${h}.${p}`, 'ascii'), signature: Buffer.from(s, 'base64url'),
+        });
+        assert.equal(answer, expect, file);
+      }
+    }
   });
 
   it('is frozen: no request can change a route', () => {
@@ -221,7 +239,7 @@ describe('both providers at once', () => {
     ...jwsCheck('RS256', 'standard'),
     ...jwsCheck('ES256', 'standard'),
     ...jwsCheck('EdDSA-ed25519', 'standard'),
-    ...jwsCheck('ML-DSA-44', 'standard'),
+    ...jwsCheck('ML-DSA-44', 'iya'),
     ...jwsCheck('ES256K', 'iya'),
     ...jwsCheck('EdDSA-ed448', 'iya'),
     ...jwsCheck('SLH-DSA-SHA2-128s', 'iya'),

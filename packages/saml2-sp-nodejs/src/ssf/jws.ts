@@ -3,7 +3,7 @@
 //
 // Verifying a Security Event Token (RFC 8417, a JWT) against the transmitter's published keys. The
 // cryptography is a provider's (src/crypto/algorithms.ts routes each algorithm): jose for RSA, PSS, the
-// NIST curves, Ed25519 and ML-DSA, this library's own node:crypto code (src/crypto/iya-jose.ts) for the
+// NIST curves and Ed25519, this library's own node:crypto code (src/crypto/iya-jose.ts) for the
 // rest. Everything else here is policy, above both providers. The key is chosen by `kid` from the JWKS,
 // never from the token, and the key's type must fit the algorithm: an EC key on another curve, an
 // OKP key whose crv the algorithm does not use, or an AKP key bound to another algorithm is not a

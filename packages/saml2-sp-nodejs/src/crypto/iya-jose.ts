@@ -3,7 +3,8 @@
 //
 // The iya JOSE provider: this library's own node:crypto signature checks, moved here unchanged from
 // src/ssf/jws.ts, for the JWS algorithms no released jose supports (src/crypto/algorithms.ts): ES256K
-// (RFC 8812), EdDSA on Ed448 (RFC 8037), SLH-DSA-SHA2-128s and SLH-DSA-SHAKE-128s (FIPS 205), and the
+// (RFC 8812), EdDSA on Ed448 (RFC 8037), ML-DSA-44/65/87 (FIPS 204; jose verifies it through Node's
+// WebCrypto ML-DSA, which Node still marks experimental), SLH-DSA-SHA2-128s and SLH-DSA-SHAKE-128s (FIPS 205), and the
 // composite ML-DSA algorithms of draft-ietf-jose-pq-composite-sigs (-07, and the two -03 kept:
 // ML-DSA-65-Ed25519 and ML-DSA-87-Ed448), in both the -07 (0x04 point, DER signature) and -03 (x || y,
 // r || s) ECDSA forms. The key has already been chosen and judged fit by src/ssf/jws.ts.

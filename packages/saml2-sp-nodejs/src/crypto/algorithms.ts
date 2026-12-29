@@ -45,6 +45,7 @@ const XENC11 = 'http://www.w3.org/2009/xmlenc11#';
 
 const JOSE_NO_ES256K = 'a jose release supporting ES256K (RFC 8812); none is announced, WebCrypto has no secp256k1';
 const JOSE_NO_ED448 = 'a jose release supporting EdDSA on Ed448 (RFC 8037); jose 6 dropped it, none is announced';
+const JOSE_ML_DSA = 'jose already verifies it; it moves when Node marks WebCrypto ML-DSA stable (today it is experimental)';
 const JOSE_SLH = 'a jose release supporting SLH-DSA (draft-ietf-cose-sphincs-plus); none is announced';
 const JOSE_COMPOSITE = 'a jose release supporting draft-ietf-jose-pq-composite-sigs, after it is an RFC';
 const XC_RSA384 = 'an xml-crypto release (after 6.4.0) shipping rsa-sha384 (RFC 9231)';
@@ -75,9 +76,9 @@ export const ALGORITHMS: readonly AlgorithmRow[] = Object.freeze([
   row('jws', 'EdDSA/Ed25519', 'jose'),
   row('jws', 'EdDSA/Ed448', 'jose', JOSE_NO_ED448),
   row('jws', 'Ed25519', 'jose'),
-  row('jws', 'ML-DSA-44', 'jose'),
-  row('jws', 'ML-DSA-65', 'jose'),
-  row('jws', 'ML-DSA-87', 'jose'),
+  row('jws', 'ML-DSA-44', 'jose', JOSE_ML_DSA),
+  row('jws', 'ML-DSA-65', 'jose', JOSE_ML_DSA),
+  row('jws', 'ML-DSA-87', 'jose', JOSE_ML_DSA),
   row('jws', 'SLH-DSA-SHA2-128s', 'jose', JOSE_SLH),
   row('jws', 'SLH-DSA-SHAKE-128s', 'jose', JOSE_SLH),
   row('jws', 'ML-DSA-44-ES256', 'jose', JOSE_COMPOSITE),
