@@ -70,6 +70,7 @@ new SignalsReceiver({
 
 - **`eventsRequested` is what the stream asks for when it is created.** The transmitter delivers what it supports of that (`receiver.stream.events_delivered`). An existing stream is updated with PATCH so it asks for event types that were missing, including `pep-policies-changed` when an embedded PEP wants policy events. A refused PATCH is logged and the receiver still starts; the PEP is told that event is excluded.
 - **`endOn` only decides which events end sessions.** Every delivered event reaches its handlers either way.
+- **`EXTENDED_ENDING_EVENTS`** is an opt-in list: the defaults, and also `credential-change`, `token-claims-change` and `identifier-changed`. Pass `endOn: EXTENDED_ENDING_EVENTS`, and add `EVENT.identifierChanged` to `eventsRequested`, to end a person's sessions when their credential, their claims or the identifier they were tracked by changes. [Session index and replay cache](token-cache.md) has the table.
 - **To end sessions only on some events of a type**, leave that type out of `endOn` and decide in a handler. For example, end the person's sessions on a `risk-level-change` only when its level is HIGH; see that event's section.
 
 ### Members every CAEP event may carry
