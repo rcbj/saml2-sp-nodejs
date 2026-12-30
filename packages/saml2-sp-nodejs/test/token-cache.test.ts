@@ -1270,7 +1270,118 @@ describe('token cache: bounded redelivery and the legacy replay key', () => {
     assert.equal(await index.containsAsync('L-between'), true);
   });
 
+  it('E: a SET dropped from the first-failure map is past the window when it fails again: refused and retry-listed at once', async () => {
+    t.queue.clear();
+    const { store, set } = flakyStore();
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
+    await index.add({ localId: 'L-ea', person: 'urn:uuid:ea' });
+    const clock = Date.parse('2027-01-06T10:00:00Z');
+    const r = new SignalsReceiver({
+      transmitter: t.url, sessionIndex: index, onEndSessions: () => {}, pollIntervalMs: 60_000, addSubjects: false, log: quiet,
+      firstFailureMapSize: 1, now: () => clock,
+    });
+    await r.start();
+    r.stop();
+    set(true);
+    const a = queueSet(t, EVENT.accountDisabled, user('ea'));
+    await r.pollOnce(); // A fails: inside its window
+    assert.equal(r.retryListLength, 0);
+    const b = queueSet(t, EVENT.accountDisabled, user('eb'));
+    const tokenA = t.queue.get(a)!;
+    t.queue.delete(a);
+    await r.pollOnce(); // B fails and pushes A out of the map
+    t.queue.delete(b);
+    t.queue.set(a, tokenA);
+    await r.pollOnce(); // A is delivered again and fails: no new window, though the clock has not moved
+    await r.pollOnce();
+    assert.ok(a in t.setErrs, 'A refused');
+    assert.equal(r.retryListLength, 1, 'and retry-listed');
+    set(false);
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 0);
+    assert.equal(await index.containsAsync('L-ea'), false);
+  });
+
+  it('B: each poll tries at most retryBatchSize retry-list events, the next poll goes on after them, and running out is logged once', async () => {
+    t.queue.clear();
+    const inner = new MemorySessionStore();
+    let broken = false;
+    const asked: string[] = [];
+    const store = {
+      get: (s: string) => inner.get(s), set: (s: string, e: never) => inner.set(s, e), delete: (s: string) => inner.delete(s),
+      compareAndSet: (s: string, v: string | undefined, n: never) => inner.compareAndSet(s, v, n),
+      addMember: (n: string, m: string) => inner.addMember(n, m), removeMember: (n: string, m: string) => inner.removeMember(n, m),
+      members: (n: string) => {
+        asked.push(n);
+        if (broken) throw new Error('store connection reset');
+        return inner.members(n);
+      },
+    } as unknown as MemorySessionStore;
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
+    const { log, lines } = recordingLog();
+    const r = new SignalsReceiver({
+      transmitter: t.url, sessionIndex: index, onEndSessions: () => {}, pollIntervalMs: 60_000, addSubjects: false, log,
+      retryWindowMs: 0, retryBatchSize: 2,
+    });
+    await r.start();
+    r.stop();
+    broken = true;
+    for (const p of ['bb1', 'bb2', 'bb3', 'bb4', 'bb5']) queueSet(t, EVENT.accountDisabled, user(p));
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 5);
+    const order = [...asked];
+    assert.equal(order.length, 5);
+    asked.length = 0;
+    await r.pollOnce();
+    assert.deepEqual(asked, order.slice(0, 2), 'exactly the budget, from the front');
+    asked.length = 0;
+    await r.pollOnce();
+    assert.deepEqual(asked, order.slice(2, 4), 'the next poll starts after them');
+    assert.equal(lines.filter((l) => /more than one poll applies/.test(l)).length, 1, 'logged once');
+    broken = false;
+  });
+
+  it('a sign-out of a row this process cannot read succeeds, and the row is gone', async () => {
+    const store = new MemorySessionStore();
+    const ik = randomBytes(32);
+    const k1 = randomBytes(32);
+    const other = new StoreSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2: randomBytes(32) }, 'k2', ik) });
+    const mine = new StoreSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', ik) });
+    await other.add({ localId: 'L-foreign', person: 'urn:uuid:foreign' });
+    const r = new SignalsReceiver({ transmitter: t.url, sessionIndex: mine, onEndSessions: () => {}, addSubjects: false, log: quiet });
+    await r.untrack('L-foreign');
+    assert.equal(store.size, 0);
+  });
+
+  it('a session whose age cannot be read is counted as covered when an event is applied again', async () => {
+    t.queue.clear();
+    const base = new MemorySessionIndex();
+    base.add({ localId: 'L-ageless', person: 'urn:uuid:ageless' });
+    let broken = true;
+    const index = {
+      add: (x: never) => base.add(x), remove: (id: string) => base.remove(id), take: (id: string) => base.take(id), contains: (id: string) => base.contains(id),
+      byEmail: (e: string) => base.byEmail(e), byIdpSession: (s: string) => base.byIdpSession(s),
+      byPerson: (p: string) => {
+        if (broken) throw new Error('index down');
+        return base.byPerson(p);
+      },
+      trackedSince: () => { throw new Error('cannot read its age'); },
+    };
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: t.url, sessionIndex: index, onEndSessions: (ids) => { ended.push(...ids); }, pollIntervalMs: 60_000, addSubjects: false, log: quiet, retryWindowMs: 0 });
+    await r.start();
+    r.stop();
+    queueSet(t, EVENT.accountDisabled, user('ageless'));
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 1);
+    broken = false;
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-ageless']);
+    assert.equal(r.retryListLength, 0);
+  });
+
   it('the retry list is bounded: the oldest is dropped, and that is logged', async () => {
+    t.queue.clear();
     const { store, set } = flakyStore();
     const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
     const { log, lines } = recordingLog();

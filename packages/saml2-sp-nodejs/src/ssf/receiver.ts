@@ -49,6 +49,10 @@ export const DEFAULT_RETRY_WINDOW_MS = 15 * 60_000;
 export const DEFAULT_RETRY_LIST_SIZE = 10_000;
 /** Default {@link SignalsReceiverOptions.retryClockSkewMs}: 60 seconds. */
 export const DEFAULT_RETRY_CLOCK_SKEW_MS = 60_000;
+/** Default {@link SignalsReceiverOptions.retryBatchSize}. */
+export const DEFAULT_RETRY_BATCH_SIZE = 100;
+/** Default {@link SignalsReceiverOptions.retryBatchMs}. */
+export const DEFAULT_RETRY_BATCH_MS = 2000;
 /** What setErrs says about a SET refused after the retry window: fixed text, nothing about its subject. */
 const NOT_APPLIED = { err: 'invalid_request', description: 'The event could not be applied' };
 
@@ -133,6 +137,15 @@ export interface SignalsReceiverOptions {
    * re-sign-in out once more is the safer error than missing a revocation. Default 60000; `0` = none.
    */
   retryClockSkewMs?: number;
+  /**
+   * How many SETs' first failures the receiver remembers. Default 10000. A SET forgotten here is treated
+   * as past the window when it fails again: refused and retry-listed at once, never given a new window.
+   */
+  firstFailureMapSize?: number;
+  /** At most this many retry-list events are tried per poll; the next poll goes on after them. Default 100. */
+  retryBatchSize?: number;
+  /** At most this many milliseconds are spent on the retry list per poll. Default 2000. */
+  retryBatchMs?: number;
   /** The clock for `retryWindowMs`, in milliseconds. Default `Date.now`. */
   now?: () => number;
   /** The SAML attribute holding the person's subject. Default iya-sts's (and AD FS's) `nameidentifier` claim. */
@@ -223,6 +236,9 @@ export class SignalsReceiver {
       retryWindowMs: DEFAULT_RETRY_WINDOW_MS,
       retryListSize: DEFAULT_RETRY_LIST_SIZE,
       retryClockSkewMs: DEFAULT_RETRY_CLOCK_SKEW_MS,
+      firstFailureMapSize: APPLIED_MAX,
+      retryBatchSize: DEFAULT_RETRY_BATCH_SIZE,
+      retryBatchMs: DEFAULT_RETRY_BATCH_MS,
       now: Date.now,
       maxEvents: 50,
       log: console,
@@ -284,7 +300,15 @@ export class SignalsReceiver {
 
   /** Forgets a local session, after a sign-out, and queues Remove Subject when nobody else shares the identifier. */
   async untrack(localId: string): Promise<void> {
-    await this.#forget(localId);
+    try {
+      await this.#forget(localId);
+    } catch (err) {
+      // A sign-out never fails on a key problem: a row this process cannot open (a kid it does not hold,
+      // a provider that failed) is deleted without being decrypted, and no Remove Subject is sent for it,
+      // since nothing in it can be read.
+      if (!(err instanceof CacheKeyUnavailableError)) throw err;
+      await this.#index.remove(localId);
+    }
   }
 
   /** Adds a handler for one event type (`EVENT.*`), or `*` for every event. */
@@ -534,10 +558,14 @@ export class SignalsReceiver {
    * jti -> when removing its sessions first failed, and per event the local ids already removed from
    * the index whose onEndSessions is still owed. At most {@link APPLIED_MAX}, oldest dropped.
    */
-  readonly #retrying = new Map<string, { first: number; removed: Set<string>[] }>();
+  readonly #retrying = new Map<string, { first: number; removed: Set<string>[]; past: boolean }>();
   /** jti -> the events of a SET refused after the retry window, still to be applied. In memory only. */
   readonly #retry = new Map<string, RetryItem[]>();
   #retryCount = 0;
+  /** jtis dropped from #retrying before their window ended, at most `firstFailureMapSize`. */
+  readonly #pastWindow = new Set<string>();
+  /** Whether running out of the retry budget has been logged (again once a pass gets through the list). */
+  #budgetLogged = false;
 
   /** How many events are waiting on the retry list (see {@link SignalsReceiverOptions.retryWindowMs}). */
   get retryListLength(): number {
@@ -548,9 +576,17 @@ export class SignalsReceiver {
   #removedFor(jti: string, count: number): Set<string>[] {
     let entry = this.#retrying.get(jti);
     if (!entry) {
-      entry = { first: Number.NaN, removed: [] };
+      // Its mark is taken before anything else is evicted, so making room cannot push it out.
+      entry = { first: Number.NaN, removed: [], past: this.#pastWindow.delete(jti) };
       this.#retrying.set(jti, entry);
-      if (this.#retrying.size > APPLIED_MAX) this.#retrying.delete(this.#retrying.keys().next().value!);
+      const cap = Math.max(1, this.#o.firstFailureMapSize);
+      if (this.#retrying.size > cap) {
+        // Forgotten, but not forgiven: a later failure of this SET is past the window.
+        const evicted = this.#retrying.keys().next().value!;
+        this.#retrying.delete(evicted);
+        this.#pastWindow.add(evicted);
+        if (this.#pastWindow.size > cap) this.#pastWindow.delete(this.#pastWindow.values().next().value!);
+      }
     }
     while (entry.removed.length < count) entry.removed.push(new Set());
     return entry.removed;
@@ -566,7 +602,7 @@ export class SignalsReceiver {
     const removed = this.#removedFor(jti, events.length);
     const entry = this.#retrying.get(jti)!;
     if (Number.isNaN(entry.first)) entry.first = now;
-    if (now - entry.first < this.#o.retryWindowMs) return 'wait';
+    if (!entry.past && now - entry.first < this.#o.retryWindowMs) return 'wait';
     this.#retrying.delete(jti);
     // The iat a re-apply is bounded by is the earlier of the SET's and the time it first failed, so a
     // skewed or missing iat cannot widen what a late re-apply ends.
@@ -589,9 +625,28 @@ export class SignalsReceiver {
   }
 
   /** Applies each event on the retry list again; one that succeeds leaves the list. */
+  /**
+   * Applies events on the retry list again, within a budget per poll (`retryBatchSize` events,
+   * `retryBatchMs`). Each SET tried moves to the back of the list, so the next poll goes on after it; an
+   * event that succeeds leaves the list.
+   */
   async #applyRetryList(): Promise<void> {
+    const started = this.#o.now();
+    const budget = Math.max(1, this.#o.retryBatchSize);
+    let tried = 0;
+    let spent = false;
     for (const [jti, list] of [...this.#retry]) {
+      if (tried >= budget || this.#o.now() - started >= this.#o.retryBatchMs) {
+        spent = true;
+        break;
+      }
+      this.#retry.delete(jti);
       while (list.length) {
+        if (tried >= budget) {
+          spent = true;
+          break;
+        }
+        tried++;
         const item = list[0]!;
         try {
           await this.#apply(item.event, item.removed, item.iat);
@@ -603,7 +658,13 @@ export class SignalsReceiver {
         this.#retryCount--;
         await this.#runHandlers(item.event);
       }
-      if (!list.length) this.#retry.delete(jti);
+      if (list.length) this.#retry.set(jti, list);
+    }
+    if (!spent) {
+      this.#budgetLogged = false;
+    } else if (!this.#budgetLogged) {
+      this.#budgetLogged = true;
+      this.#o.log.warn('ssf: the retry list holds more than one poll applies; the rest is applied at later polls');
     }
   }
 
@@ -734,7 +795,13 @@ export class SignalsReceiver {
     const limit = iat * 1000 + Math.max(0, this.#o.retryClockSkewMs);
     const out: string[] = [];
     for (const id of ids) {
-      const at = await since(id);
+      let at: number | undefined;
+      try {
+        at = await since(id);
+      } catch {
+        // Its age cannot be read: counted as covered, so the removal goes ahead for it.
+        at = undefined;
+      }
       if (at === undefined || Math.floor(at / 1000) * 1000 <= limit) out.push(id);
     }
     return out;
