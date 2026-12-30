@@ -580,7 +580,8 @@ describe('token cache: key errors, unknown kids, versions, shared instances, evi
       await assert.rejects(index.byPerson('urn:uuid:c1'), typed);
       await assert.rejects(index.byIdpSession('S-c1'), typed);
       await assert.rejects(index.takeAsync('L-c1'), typed);
-      await assert.rejects(index.remove('L-c1'), typed);
+      // remove() needs the index key for the slot, but never byId: a sign-out deletes without decrypting.
+      if (method === 'indexKey') await assert.rejects(index.remove('L-c1'), typed);
       failing.delete(method);
       assert.equal(store.size, 1, `${method}: the entry is kept`);
       assert.deepEqual(await index.byPerson('urn:uuid:c1'), ['L-c1'], `${method}: found once it recovers, membership kept`);
@@ -1061,7 +1062,7 @@ describe('token cache: bounded redelivery and the legacy replay key', () => {
     const { store, set } = flakyStore();
     const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
     await index.add({ localId: 'L-rd', person: 'urn:uuid:rd' });
-    let clock = Date.parse('2027-01-05T10:00:00Z');
+    let clock = Date.now();
     const ended: string[] = [];
     const { log, lines } = recordingLog();
     const r = new SignalsReceiver({ transmitter: t.url, sessionIndex: index, onEndSessions: (ids) => { ended.push(...ids); }, pollIntervalMs: 60_000, addSubjects: false, log, now: () => clock });
@@ -1275,7 +1276,7 @@ describe('token cache: bounded redelivery and the legacy replay key', () => {
     const { store, set } = flakyStore();
     const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
     await index.add({ localId: 'L-ea', person: 'urn:uuid:ea' });
-    const clock = Date.parse('2027-01-06T10:00:00Z');
+    const clock = Date.now();
     const r = new SignalsReceiver({
       transmitter: t.url, sessionIndex: index, onEndSessions: () => {}, pollIntervalMs: 60_000, addSubjects: false, log: quiet,
       failureTrackSize: 1, now: () => clock,
@@ -1378,6 +1379,55 @@ describe('token cache: bounded redelivery and the legacy replay key', () => {
     await r.pollOnce();
     assert.deepEqual(ended, ['L-ageless']);
     assert.equal(r.retryListLength, 0);
+  });
+
+  it('a SET issued longer ago than the window, never seen before, is refused at once and applied later from the retry list', async () => {
+    t.queue.clear();
+    const { store, set } = flakyStore();
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
+    await index.add({ localId: 'L-old-iat', person: 'urn:uuid:old-iat' });
+    const clock = Date.now() + 20 * MINUTE; // the SET's iat is twenty minutes old by this clock
+    const r = new SignalsReceiver({
+      transmitter: t.url, sessionIndex: index, onEndSessions: () => {}, pollIntervalMs: 60_000, addSubjects: false, log: quiet, now: () => clock,
+    });
+    await r.start();
+    r.stop();
+    set(true);
+    const jti = queueSet(t, EVENT.accountDisabled, user('old-iat'));
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 1, 'retry-listed on its first failure');
+    await r.pollOnce();
+    assert.ok(jti in t.setErrs, 'refused at once, no fresh window');
+    set(false);
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 0);
+    assert.equal(await index.containsAsync('L-old-iat'), false);
+  });
+
+  it('a sign-out succeeds while the key provider cannot look up a kid: the row is gone and no Remove Subject is sent', async () => {
+    t.queue.clear();
+    const store = new MemorySessionStore();
+    const keys = staticKeys();
+    let down = false;
+    const provider = {
+      current: () => keys.current(), indexKey: () => keys.indexKey(),
+      byId: (kid: string) => {
+        if (down) throw new Error('KMS outage');
+        return keys.byId(kid);
+      },
+    };
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: provider });
+    const r = new SignalsReceiver({ transmitter: t.url, sessionIndex: index, onEndSessions: () => {}, pollIntervalMs: 60_000, log: quiet });
+    await r.start();
+    r.stop();
+    await r.track('L-kms', login('kms', 'idp-kms'));
+    await r.pollOnce(); // the Add Subject calls go out
+    const before = t.subjects.filter((c) => !c.add).length;
+    down = true;
+    await r.untrack('L-kms');
+    await r.pollOnce();
+    assert.equal(store.size, 0, 'the row is gone');
+    assert.equal(t.subjects.filter((c) => !c.add).length, before, 'no Remove Subject');
   });
 
   it('the retry list is bounded: the oldest is dropped, and that is logged', async () => {

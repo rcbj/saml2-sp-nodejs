@@ -560,6 +560,24 @@ export class StoreSessionIndex implements SessionIndex {
     return { version: e.version, d };
   }
 
+  /** What a raw row holds, or undefined when it cannot be opened for any reason. Changes nothing. */
+  async #tryOpen(slot: string, e: StoredEntry): Promise<EntryData | undefined> {
+    try {
+      if (this.#keys) {
+        if (!isEnvelope(e.value)) return undefined;
+        const keys = this.#keys;
+        const kid = e.value.kid;
+        const key = await askProvider(() => keys.byId(kid));
+        return key ? parseData(openWith(key, this.#ns, slot, e.value)) : undefined;
+      }
+      if (isEnvelope(e.value)) return undefined;
+      return parseData(Buffer.from(JSON.stringify(e.value), 'utf8'));
+    } catch {
+      // Not opened: its memberships are left to pruning.
+      return undefined;
+    }
+  }
+
   async #value(slot: string, d: EntryData): Promise<StoredEntry['value']> {
     if (!this.#keys) return { v: 0, ...d };
     const keys = this.#keys;
@@ -616,12 +634,15 @@ export class StoreSessionIndex implements SessionIndex {
   async remove(localId: string): Promise<void> {
     const slot = await this.#slot(localId);
     for (let i = 0; i < CAS_ATTEMPTS; i++) {
-      const e = await this.#read(slot);
+      // The raw row, never decrypted to decide: a sign-out deletes the slot by its version even when
+      // this process cannot open it (a kid it does not hold, a key provider that is down).
+      const e = await this.#store.get(slot);
       if (!e) return;
-      // A sign-out deletes the slot even when this process cannot open it; its memberships are pruned
-      // by the next lookup that finds the slot empty.
       if (await this.#cas(slot, e.version, undefined)) {
-        if (e.d) await this.#unlink(slot, e.d);
+        // Its memberships are unlinked when the row opens; otherwise the next lookup that finds the slot
+        // empty prunes them.
+        const d = await this.#tryOpen(slot, e);
+        if (d) await this.#unlink(slot, d);
         return;
       }
     }

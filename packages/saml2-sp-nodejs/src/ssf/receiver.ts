@@ -604,7 +604,10 @@ export class SignalsReceiver {
     const removed = this.#removedFor(jti, events.length);
     const entry = this.#retrying.get(jti)!;
     if (Number.isNaN(entry.first)) entry.first = now;
-    if (!entry.past && now - entry.first < this.#o.retryWindowMs) return 'wait';
+    // A SET issued longer ago than the window is past it too, whether or not its failures were remembered.
+    const iats = events.map((event) => event.iat).filter((iat): iat is number => typeof iat === 'number');
+    const old = iats.length > 0 && now - Math.min(...iats) * 1000 > this.#o.retryWindowMs;
+    if (!entry.past && !old && now - entry.first < this.#o.retryWindowMs) return 'wait';
     this.#retrying.delete(jti);
     // The iat a re-apply is bounded by is the earlier of the SET's and the time it first failed, so a
     // skewed or missing iat cannot widen what a late re-apply ends.
