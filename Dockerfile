@@ -5,7 +5,7 @@
 # The demo app's image, and a test stage that is not part of it.
 # `docker build --target test .` runs the unit suite. `docker build .` does not: the test stage is a
 # sibling of the demo stage. The library is compiled in the build stage. The demo stage holds what runs
-# (the compiled library, its runtime dependencies xml-crypto, @xmldom/xmldom and iya-pep, and the demo,
+# (the compiled library, its runtime dependencies xml-crypto, xml-encryption, jose, @xmldom/xmldom and iya-pep, and the demo,
 # whose server.ts Node runs as it is)
 # plus the library sources and scripts/configure-iya-sts.ts, so that script runs inside this image.
 # The iya-sts listener CA trust chain IS in the image: idpCa's file, demo/generated/idp-ca.pem, which
@@ -13,7 +13,7 @@
 # metadata documents are NOT: compose mounts demo/generated at /app/demo/generated, and the live
 # sign-in mounts them one file each.
 # 24.22.1: the 21 October 2026 security release, which fixes HTTP2Shell / Node2Shell (CVE-2026-111497).
-FROM node:26.13.1-alpine AS build
+FROM node:26.15.1-alpine AS build
 WORKDIR /src
 COPY package.json package-lock.json ./
 COPY packages/saml2-sp-nodejs/package.json packages/saml2-sp-nodejs/
@@ -43,7 +43,7 @@ COPY scripts scripts
 COPY VERSION VERSION
 RUN npm test && node scripts/version.mjs --check-manifests
 
-FROM node:26.13.1-alpine
+FROM node:26.15.1-alpine
 ENV NODE_ENV=production
 WORKDIR /app
 COPY package.json package-lock.json ./

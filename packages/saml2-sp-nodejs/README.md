@@ -1,6 +1,6 @@
 # saml2-sp-nodejs
 
-A **SAML 2.0 service provider** for server-side Node.js applications: signed AuthnRequests, and Responses received on **HTTP-POST**, **HTTP-Redirect** or **HTTP-Artifact**, validated strictly, with encrypted assertions decrypted. Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 24.22.1+). Runtime dependencies: [`xml-crypto`](https://github.com/node-saml/xml-crypto), [`@xmldom/xmldom`](https://github.com/xmldom/xmldom), and, optionally, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs): an optional peer dependency pinned to a commit, which you install to enable the embedded PEP and which is loaded only when a `pep` section is present (without it a `pep` section is refused). Everything else is `node:crypto`, `node:zlib` and `node:https`.
+A **SAML 2.0 service provider** for server-side Node.js applications: signed AuthnRequests, and Responses received on **HTTP-POST**, **HTTP-Redirect** or **HTTP-Artifact**, validated strictly, with encrypted assertions decrypted. Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 24.22.1+). Runtime dependencies: [`xml-crypto`](https://github.com/node-saml/xml-crypto), [`xml-encryption`](https://github.com/auth0/node-xml-encryption), [`jose`](https://github.com/panva/jose), [`@xmldom/xmldom`](https://github.com/xmldom/xmldom), and, optionally, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs): an optional peer dependency pinned to a commit, which you install to enable the embedded PEP and which is loaded only when a `pep` section is present (without it a `pep` section is refused). The algorithms those libraries do not support yet are `node:crypto` ([Which library does the cryptography](../../docs/algorithms.md#which-library-does-the-cryptography)); everything else is `node:zlib` and `node:https`.
 
 **Documentation:** <https://rcbj.github.io/saml2-sp-nodejs/> (guide, Shared Signals handlers, API reference)
 
@@ -88,7 +88,7 @@ Every Response, whichever binding brought it:
 - **The Response**: Version 2.0, the identity provider as Issuer, `Destination` equal to the ACS (required when the Response is signed), `InResponseTo` one of the requests this browser has outstanding, status `Success` (otherwise a `status` error with the codes).
 - **Exactly one assertion**, decrypted if it is encrypted, signed by default.
 - **The assertion**: the identity provider as Issuer; a bearer `SubjectConfirmation` whose `Recipient` is the ACS, whose `InResponseTo` matches, which has not expired and has no `NotBefore`; `Conditions` in their time window; this service provider in every `AudienceRestriction`; an `AuthnStatement`, with its `SessionNotOnOrAfter` not passed.
-- **Once only**: the assertion's ID is remembered until it could no longer be presented. The default `MemoryReplayCache` is one process's. Give `ServiceProvider` a shared `replayCache` when the application runs several.
+- **Once only**: the assertion's ID is remembered until it could no longer be presented, under a hash of the ID, never the ID itself. The default `MemoryReplayCache` is one process's. Give `ServiceProvider` a shared `replayCache` when the application runs several (and, optionally, a `cacheKeyProvider` for HMAC slot keys; [Session index and replay cache](docs/token-cache.md)).
 
 ## The three response bindings
 
@@ -134,15 +134,15 @@ await signals.untrack(session.id);
 ```
 
 - **One stream, found or created.** `start()` reads `/.well-known/ssf-configuration`. It reuses the application's poll stream (`GET` on the configuration endpoint lists the caller's streams) or creates one, then polls.
-- **Every SET is verified before anything acts on it**: the signature against the transmitter's JWKS (any algorithm under [Signature algorithms](../../docs/algorithms.md#signature-algorithms); the key is chosen by `kid`, never from the token, and must fit the algorithm), `iss`, `aud` (the stream's), `typ` and `jti`. A SET is acknowledged only once handled. One it refuses is reported in `setErrs` and changes nothing.
+- **Every SET is verified before anything acts on it**: the signature against the transmitter's JWKS (any algorithm under [Signature algorithms](../../docs/algorithms.md#signature-algorithms); the key is chosen by `kid`, never from the token, and must fit the algorithm), `iss`, `aud` (the stream's), `typ` and `jti`. A SET is acknowledged only once handled. One it refuses is reported in `setErrs` and changes nothing. One whose sessions could not be removed from the index is left to be delivered again for `retryWindowMs` (15 minutes), then refused and applied again from memory until its retry deadline ([Revocation on Shared Signals](docs/token-cache.md#revocation-on-shared-signals)). With your own `sessionIndex`, the receiver does not read its lifetime; set the receiver's `absoluteLifetime` to the index's, or events may leave the retry list before the sessions they name expire.
 - **Matching events to sessions.** `track()` records three things from the SAML login:
   - the person's subject, read from `subjectAttribute`, which defaults to iya-sts's (and AD FS's) `nameidentifier` claim and holds `urn:uuid:…`;
-  - their email address;
+  - their email address, as the identity provider asserts it (IdP-asserted; it is not verified here);
   - the IdP session, the assertion's `SessionIndex`, which is the session id a CAEP event names.
 
-  A `session-revoked` naming an IdP session ends only the local sessions started from it. An account event (`account-disabled`, `account-purged`, `credential-compromise`, `sessions-revoked`) ends all of the person's local sessions. `endOn` changes which types end sessions; every event also goes to the `on(type)` handlers.
+  A `session-revoked` naming an IdP session ends only the local sessions started from it. An account event (`account-disabled`, `account-purged`, `credential-compromise`, `sessions-revoked`) ends all of the person's local sessions; `endOn: EXTENDED_ENDING_EVENTS` adds `credential-change`, `token-claims-change` and `identifier-changed`. `endOn` changes which types end sessions; every event also goes to the `on(type)` handlers.
 - **Handlers, one per event type.** `on(EVENT.x, handler)` for any of CAEP's eight and RISC's fourteen types (`EVENT`, `CAEP_EVENTS`, `RISC_EVENTS`), or `'*'` for all. Handlers run after the SET is verified and before it is acknowledged. One that throws is logged, and the SET is still acknowledged. **[Handling CAEP and RISC events](docs/signals.md)** lists every type, its members, its default and a handler for each.
-- **Several processes.** The default `MemorySessionIndex` is one process's memory. Give every process the same `sessionIndex` (a table, Redis), and run the receiver in one of them, so an event ends sessions wherever they were created.
+- **Several processes.** The default `MemorySessionIndex` is one process's memory, its entries encrypted under a random key of its own and keyed by hashes, with `absoluteLifetime` (30 days) and, when set, `idleTimeout` (off by default) checked at the read. Give every process a `StoreSessionIndex` over one shared store (a table, Redis), with a `cacheKeyProvider` to encrypt its entries, and run the receiver in one of them, so an event ends sessions wherever they were created. **[Session index and replay cache](docs/token-cache.md)** lists every option and default.
 - **Authentication.** Use `tls.cert`/`tls.key` (mutual TLS), or `headers()` to supply an `authorization` header for a transmitter that wants a token.
 
 ## Concurrency: what may be shared
@@ -181,7 +181,7 @@ npx saml2-sp-nodejs metadata --config saml.json --out sp-metadata.xml
 | | |
 |---|---|
 | `ServiceProvider.fromFile(path, overrides?, options?)` | Read a JSON configuration (paths relative to it) and load the IdP metadata. |
-| `ServiceProvider.create(config, { baseDir?, replayCache? })` | The same from an object. |
+| `ServiceProvider.create(config, { baseDir?, replayCache?, cacheKeyProvider? })` | The same from an object. |
 | `sp.login({ relayState?, forceAuthn?, isPassive?, subjectHint?, subjectHintFormat?, requestBinding?, responseBinding?, nonce? })` | A signed AuthnRequest: `{ id, binding, responseBinding, url, xml }`, plus `fields` and `html` for POST. `nonce` puts a CSP nonce on the auto-submit script. |
 | `sp.acs({ method, url, body? }, { requestId? })` | Validate the Response; resolves to a `SamlLogin`. `body` is the raw form text or a parsed object. |
 | `sp.metadata()` | This service provider's metadata. |

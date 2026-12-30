@@ -20,7 +20,8 @@ import { readConfigFile, resolveConfig, type RequestBinding, type ResolvedConfig
 import { SamlError } from './errors.ts';
 import { send, type BackChannelOptions } from './http.ts';
 import { readIdpMetadata, writeSpMetadata, type IdpMetadata } from './metadata.ts';
-import { MemoryReplayCache, type ReplayCache } from './replay.ts';
+import { HashedReplayCache, MemoryReplayCache, type ReplayCache } from './replay.ts';
+import type { CacheKeyProvider } from './cache.ts';
 import { buildPep, deny, engineAccess, engineSubject, loadDecision, subjectOf, unavailable, type AccessRequest, type Decision, type PepEngine, type PepHandle } from './pep/saml-pep.ts';
 import { validateResponse, type SamlLogin } from './response.ts';
 import { signEnveloped } from './signature.ts';
@@ -30,6 +31,20 @@ import { BINDING, NS, escapeXml, newId, parseXml } from './xml.ts';
 export interface ServiceProviderOptions {
   /** Where accepted assertion IDs are remembered. Default: this process's memory. */
   replayCache?: ReplayCache;
+  /**
+   * The index key the replay cache's slot keys are made with (HMAC-SHA-256 of each assertion ID). Opt-in,
+   * for a shared replay cache: give every process the same one. Default: SHA-256 of the ID, which needs
+   * nothing shared.
+   */
+  cacheKeyProvider?: CacheKeyProvider;
+  /**
+   * For a rolling upgrade of an application `replayCache` shared with processes of an earlier version,
+   * which key it by the assertion's issuer and ID as they are: each assertion is checked and recorded
+   * under that key too, after its hashed slots, so a replay is caught whichever version saw it first.
+   * Default true. Set false once every process is upgraded, so the cache holds hashes only. The default
+   * in-memory cache is never shared and ignores it.
+   */
+  legacyReplayKeys?: boolean;
 }
 
 /** Per sign-in choices; each defaults to the configuration. */
@@ -91,7 +106,9 @@ export class ServiceProvider {
   constructor(config: ResolvedConfig, idp: IdpMetadata | undefined, options: ServiceProviderOptions = {}) {
     this.config = config;
     this.#idp = idp;
-    this.#replayCache = options.replayCache ?? new MemoryReplayCache();
+    this.#replayCache = new HashedReplayCache(options.replayCache ?? new MemoryReplayCache(), options.cacheKeyProvider, {
+      legacyRawKeys: options.replayCache !== undefined && options.legacyReplayKeys !== false,
+    });
   }
 
   /** Builds a service provider from a configuration object and loads the identity provider's metadata. */
@@ -149,10 +166,14 @@ export class ServiceProvider {
 
   /**
    * {@link decide} for the local session `localId` in `sessions` (the receiver's index). A session
-   * that ended, or was never tracked, is denied without asking the engine.
+   * that ended, or was never tracked, is denied without asking the engine. An index with
+   * `containsAsync` (a {@link StoreSessionIndex}) is asked that; otherwise its synchronous `contains`.
    */
-  async decideSession(sessions: { contains(localId: string): boolean } | undefined, localId: string | undefined, login: SamlLogin, access: AccessRequest): Promise<Decision> {
-    if (!sessions || localId == null || !sessions.contains(localId)) {
+  async decideSession(sessions: { contains?(localId: string): boolean; containsAsync?(localId: string): Promise<boolean> } | undefined, localId: string | undefined, login: SamlLogin, access: AccessRequest): Promise<Decision> {
+    const live = !sessions || localId == null ? false
+      : typeof sessions.containsAsync === 'function' ? (await sessions.containsAsync(localId)) === true
+        : typeof sessions.contains === 'function' ? sessions.contains(localId) === true : false;
+    if (!live) {
       await loadDecision();
       return deny('no signed-in session');
     }

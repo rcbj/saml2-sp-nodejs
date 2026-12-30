@@ -1,6 +1,6 @@
 {
   "name": "saml2-sp-nodejs",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Server-side SAML 2.0 service provider for Node.js: signed AuthnRequests on HTTP-Redirect or HTTP-POST, and Responses received on HTTP-POST, HTTP-Redirect or HTTP-Artifact (with SOAP artifact resolution), validated strictly. TypeScript, usable from JavaScript.",
   "homepage": "https://rcbj.github.io/saml2-sp-nodejs/",
   "repository": {
@@ -52,7 +52,9 @@
   },
   "dependencies": {
     "@xmldom/xmldom": "^0.9.12",
-    "xml-crypto": "^6.4.0"
+    "jose": "^6.3.1",
+    "xml-crypto": "^6.4.0",
+    "xml-encryption": "^6.0.2"
   },
   "peerDependencies": {
     "iya-pep": "github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2"
@@ -63,9 +65,9 @@
     }
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "iya-pep": "github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   },
   "author": "Iya CyberSecurity Solutions, LLC",
   "publishConfig": {

@@ -21,9 +21,11 @@ export type { RequestBinding, ResolvedConfig, ResponseBinding, SamlConfig } from
 export type { SamlLogin } from './response.ts';
 export { usernameOf, USERNAME_ATTRIBUTES } from './response.ts';
 export type { IdpMetadata } from './metadata.ts';
-export { MemoryReplayCache } from './replay.ts';
+export { HashedReplayCache, MemoryReplayCache } from './replay.ts';
+export { RandomCacheKeyProvider, StaticCacheKeyProvider, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_ABSOLUTE_LIFETIME_MS } from './cache.ts';
+export type { CacheKey, CacheKeyProvider, CacheLifetimes, Envelope } from './cache.ts';
 export type { ReplayCache } from './replay.ts';
-export { SamlError } from './errors.ts';
+export { CacheKeyUnavailableError, SamlError } from './errors.ts';
 export type { SamlErrorCode, SamlStatus } from './errors.ts';
 export { postFormHtml } from './bindings.ts';
 export { KEY_TYPES, createSelfSignedKeyPair } from './x509.ts';
@@ -33,11 +35,11 @@ export type { DecryptOptions } from './encryption.ts';
 export { encryptionMethods } from './metadata.ts';
 export { SIGNATURE_METHODS, digestMethodFor, signatureMethodFor } from './xml-algorithms.ts';
 export type { KeyPair, KeyPairOptions } from './x509.ts';
-export { SignalsReceiver, addSubjectsSetting } from './ssf/receiver.ts';
+export { DEFAULT_FAILURE_TRACK_SIZE, DEFAULT_RETRY_BUDGET, DEFAULT_RETRY_BUDGET_MS, DEFAULT_RETRY_CLOCK_SKEW_MS, DEFAULT_RETRY_LIST_SIZE, DEFAULT_RETRY_WINDOW_MS, SignalsReceiver, addSubjectsSetting } from './ssf/receiver.ts';
 export type { SignalEvent, SignalsReceiverOptions } from './ssf/receiver.ts';
-export { MemorySessionIndex, trackedFrom, DEFAULT_SUBJECT_ATTRIBUTE } from './ssf/session-index.ts';
-export type { SessionIndex, TrackedSession } from './ssf/session-index.ts';
-export { EVENT, CAEP_EVENTS, RISC_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_ENDING_EVENTS, subjectOf } from './ssf/events.ts';
+export { MemorySessionIndex, MemorySessionStore, StoreSessionIndex, trackedFrom, DEFAULT_SUBJECT_ATTRIBUTE } from './ssf/session-index.ts';
+export type { SessionIndex, SessionIndexOptions, SessionStore, StoredEntry, StoreSessionIndexOptions, TrackedSession } from './ssf/session-index.ts';
+export { EVENT, CAEP_EVENTS, RISC_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_ENDING_EVENTS, EXTENDED_ENDING_EVENTS, subjectOf } from './ssf/events.ts';
 export {
   POLICIES_CHANGED_EVENT, AMR_ATTRIBUTES, IYA_PEP_SPEC, NOT_INSTALLED as PEP_NOT_INSTALLED, deny, unavailable, expandPlaceholder, pepSection, subjectOf as pepSubjectOf,
   wantsEvents, statusMap, jwkThumbprint, pemThumbprint, sameThumbprint, buildPep, engineSubject, engineAccess,

@@ -27,13 +27,17 @@ export interface Transmitter {
   polls: number;
   /** Add/Remove Subject calls, in the order they arrived. */
   subjects: Array<{ add: boolean; subject: Record<string, unknown> }>;
+  /** Every setErrs member a poll reported, by jti. */
+  setErrs: Record<string, unknown>;
+  /** Every jti a poll acknowledged. */
+  acked: string[];
   /** Milliseconds each poll waits before it answers. */
   pollDelay: number;
   close(): Promise<void>;
 }
 
 export async function startTransmitter(): Promise<Transmitter> {
-  const t = { queue: new Map<string, string>(), discoveries: 0, polls: 0, subjects: [], pollDelay: 0 } as unknown as Transmitter;
+  const t = { queue: new Map<string, string>(), discoveries: 0, polls: 0, subjects: [], pollDelay: 0, setErrs: {}, acked: [] } as unknown as Transmitter;
   const streams: Record<string, unknown>[] = [];
   let base = '';
   const server = http.createServer((req, res) => {
@@ -67,7 +71,12 @@ export async function startTransmitter(): Promise<Transmitter> {
       if (url.pathname === '/ssf/poll') {
         t.polls++;
         const body = JSON.parse(text || '{}');
-        for (const jti of body.ack ?? []) t.queue.delete(jti);
+        for (const jti of body.ack ?? []) {
+          t.queue.delete(jti);
+          t.acked.push(jti);
+        }
+        Object.assign(t.setErrs, body.setErrs ?? {});
+        for (const jti of Object.keys(body.setErrs ?? {})) t.queue.delete(jti);
         if (t.pollDelay) await sleep(t.pollDelay);
         return out(200, { sets: Object.fromEntries(t.queue), moreAvailable: false });
       }
