@@ -66,8 +66,15 @@ export class SamlError extends Error {
  * own error is not attached, so it cannot reach a log through this one.
  */
 export class CacheKeyUnavailableError extends SamlError {
-  constructor() {
+  /**
+   * From a lookup that went on past the entries it could not read: the local ids of those it could.
+   * Undefined when nothing was looked up.
+   */
+  readonly readable: string[] | undefined;
+
+  constructor(readable?: string[]) {
     super('cache_key_unavailable', 'the cache key provider is unavailable');
     this.name = 'CacheKeyUnavailableError';
+    this.readable = readable;
   }
 }

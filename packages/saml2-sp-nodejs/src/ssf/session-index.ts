@@ -681,11 +681,16 @@ export class StoreSessionIndex implements SessionIndex {
     const now = Date.now();
     const name = setName(await this.#indexKey(), kind, value);
     const out: string[] = [];
+    let unreadable = false;
     for (const slot of await this.#store.members(name)) {
       const e = await this.#read(slot);
-      // A row under a kid this process does not hold: not "no rows". The lookup fails, keeping the row
-      // and its membership, so a revocation is retried rather than acknowledged as matching nobody.
-      if (e && !e.d) throw new CacheKeyUnavailableError();
+      // A row under a kid this process does not hold: not "no rows". The lookup goes on past it, keeping
+      // the row and its membership, and fails ONCE at the end, carrying the ids it could read, so a
+      // revocation ends those and is retried rather than acknowledged as matching nobody.
+      if (e && !e.d) {
+        unreadable = true;
+        continue;
+      }
       if (!e?.d || e.d[FIELD[kind]] !== value) {
         await this.#prune(name, slot, kind, value);
         continue;
@@ -696,6 +701,7 @@ export class StoreSessionIndex implements SessionIndex {
       }
       out.push(e.d.localId);
     }
+    if (unreadable) throw new CacheKeyUnavailableError(out);
     return out;
   }
 

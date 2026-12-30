@@ -20,7 +20,7 @@
 // The poll loop is this module's own timer: it is the receiver, and polling is what an RFC 8936
 // receiver does. stop() ends it.
 
-import { SamlError } from '../errors.ts';
+import { CacheKeyUnavailableError, SamlError } from '../errors.ts';
 import { send, type BackChannelOptions } from '../http.ts';
 import { POLICIES_CHANGED_EVENT, sameThumbprint, wantsEvents, type PepHandle } from '../pep/saml-pep.ts';
 import type { SamlLogin } from '../response.ts';
@@ -568,7 +568,11 @@ export class SignalsReceiver {
     if (Number.isNaN(entry.first)) entry.first = now;
     if (now - entry.first < this.#o.retryWindowMs) return 'wait';
     this.#retrying.delete(jti);
-    this.#retry.set(jti, events.map((event, i) => ({ event, iat: event.iat, removed: removed[i]! })));
+    // The iat a re-apply is bounded by is the earlier of the SET's and the time it first failed, so a
+    // skewed or missing iat cannot widen what a late re-apply ends.
+    const failedAt = Math.floor(entry.first / 1000);
+    const bound = (iat: number | undefined) => (iat === undefined ? failedAt : Math.min(iat, failedAt));
+    this.#retry.set(jti, events.map((event, i) => ({ event, iat: bound(event.iat), removed: removed[i]! })));
     this.#retryCount += events.length;
     let dropped = 0;
     while (this.#retryCount > this.#o.retryListSize && this.#retry.size) {
@@ -671,20 +675,49 @@ export class SignalsReceiver {
       event.sessions = await this.#sessionsFor(event.type, event.subject);
       return;
     }
-    let found = await this.#sessionsFor(event.type, event.subject);
+    // A lookup that could not read every entry still hands back those it could: they are removed and
+    // reported in this pass, and the failure is raised once, at the end.
+    let found: string[];
+    let pending: unknown;
+    try {
+      found = await this.#sessionsFor(event.type, event.subject);
+    } catch (err) {
+      if (!(err instanceof CacheKeyUnavailableError) || !err.readable) throw err;
+      found = err.readable;
+      pending = err;
+    }
     if (notAfter !== undefined) found = await this.#createdBy(found, notAfter);
     for (const id of found) {
-      await this.#forget(id);
+      try {
+        await this.#forget(id);
+      } catch (err) {
+        // Those already removed have left the index, so a redelivery would never find them again: the
+        // application is told about them now, and the failure is raised for the redelivery path.
+        await this.#tell(event, removed);
+        throw err;
+      }
       removed.add(id);
     }
+    if (pending !== undefined) {
+      await this.#tell(event, removed);
+      throw pending;
+    }
+    await this.#tell(event, removed);
+  }
+
+  /**
+   * Calls onEndSessions with the ids removed from the index, then forgets them. A failing callback is
+   * the application's: the library's removals are done, so it is logged once with fixed text and the
+   * SET goes on as it would have.
+   */
+  async #tell(event: SignalEvent, removed: Set<string>): Promise<void> {
     event.sessions = [...removed];
     if (!event.sessions.length) return;
     event.ended = true;
     try {
       await this.#o.onEndSessions(event.sessions, event);
     } catch {
-      // The library's removals are done; the application's own store is the application's to fix.
-      this.#o.log.error('ssf: onEndSessions threw; the sessions were removed from the index and the SET is acknowledged');
+      this.#o.log.error('ssf: onEndSessions threw; the sessions were removed from the index');
       event.ended = false;
     }
     removed.clear();

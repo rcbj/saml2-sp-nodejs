@@ -1173,6 +1173,103 @@ describe('token cache: bounded redelivery and the legacy replay key', () => {
     assert.equal(await index.containsAsync('L-next-second'), true);
   });
 
+  it('partial removal 1: when the second removal fails, onEndSessions is told the first before the SET is retried, and the redelivery reports only the second', async () => {
+    const inner = new MemorySessionStore();
+    let deletes = 0;
+    let failSecond = false;
+    const store = {
+      get: (s: string) => inner.get(s), set: (s: string, e: never) => inner.set(s, e), delete: (s: string) => inner.delete(s),
+      compareAndSet: (s: string, v: string | undefined, n: never) => {
+        if (n === undefined && failSecond && ++deletes === 2) throw new Error('store connection reset');
+        return inner.compareAndSet(s, v, n);
+      },
+      addMember: (n: string, m: string) => inner.addMember(n, m), removeMember: (n: string, m: string) => inner.removeMember(n, m),
+      members: (n: string) => inner.members(n),
+    } as unknown as MemorySessionStore;
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
+    await index.add({ localId: 'L-p1', person: 'urn:uuid:partial' });
+    await index.add({ localId: 'L-p2', person: 'urn:uuid:partial' });
+    const calls: string[][] = [];
+    const r = new SignalsReceiver({ transmitter: t.url, sessionIndex: index, onEndSessions: (ids) => { calls.push([...ids]); }, pollIntervalMs: 60_000, addSubjects: false, log: quiet });
+    await r.start();
+    r.stop();
+    failSecond = true;
+    const jti = queueSet(t, EVENT.accountDisabled, user('partial'));
+    await r.pollOnce();
+    assert.deepEqual(calls, [['L-p1']], 'told about the one removed before the failure');
+    assert.equal(await index.containsAsync('L-p2'), true);
+    failSecond = false;
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(calls, [['L-p1'], ['L-p2']], 'the redelivery reports only the second');
+    assert.ok(t.acked.includes(jti));
+    assert.equal(jti in t.setErrs, false);
+  });
+
+  it('partial removal 2: a pass goes on past an entry it cannot read, removes the one it can, and raises once', async () => {
+    const store = new MemorySessionStore();
+    const k1 = randomBytes(32);
+    const k2 = randomBytes(32);
+    const ik = randomBytes(32);
+    const other = new StoreSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2 }, 'k2', ik) });
+    const mine = new StoreSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', ik) });
+    await other.add({ localId: 'L-unknown-kid', person: 'urn:uuid:pr2' });
+    await mine.add({ localId: 'L-readable', person: 'urn:uuid:pr2' });
+    await assert.rejects(mine.byPerson('urn:uuid:pr2'), (err: unknown) => err instanceof CacheKeyUnavailableError && JSON.stringify(err.readable) === '["L-readable"]');
+    const calls: string[][] = [];
+    const r = new SignalsReceiver({ transmitter: t.url, sessionIndex: mine, onEndSessions: (ids) => { calls.push([...ids]); }, pollIntervalMs: 60_000, addSubjects: false, log: quiet });
+    await r.start();
+    r.stop();
+    const jti = queueSet(t, EVENT.accountDisabled, user('pr2'));
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(calls, [['L-readable']], 'the readable one is removed in the same pass');
+    assert.equal(await other.containsAsync('L-unknown-kid'), true, 'the unreadable one is kept');
+    assert.equal(await other.containsAsync('L-readable'), false);
+    assert.ok(t.queue.has(jti) && !t.acked.includes(jti) && !(jti in t.setErrs), 'raised: retried, not acknowledged');
+    const ra = new SignalsReceiver({ transmitter: t.url, sessionIndex: other, onEndSessions: (ids) => { calls.push([...ids]); }, pollIntervalMs: 60_000, addSubjects: false, log: quiet });
+    await ra.start();
+    ra.stop();
+    await ra.pollOnce();
+    await ra.pollOnce();
+    assert.deepEqual(calls, [['L-readable'], ['L-unknown-kid']]);
+    assert.ok(t.acked.includes(jti));
+  });
+
+  it('partial removal 3: a re-apply is bounded by the earlier of the iat and the first failure, so a session created between them survives', async () => {
+    const { store, set } = flakyStore();
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
+    const real = Date.now();
+    const at = async (ms: number, id: string) => {
+      const now = mock.method(Date, 'now', () => real + ms);
+      try {
+        await index.add({ localId: id, person: 'urn:uuid:pr3' });
+      } finally {
+        now.mock.restore();
+      }
+    };
+    await at(-200_000, 'L-old');
+    let clock = real - 120_000; // the SET first fails two minutes before its own iat
+    const ended: string[] = [];
+    const r = new SignalsReceiver({
+      transmitter: t.url, sessionIndex: index, onEndSessions: (ids) => { ended.push(...ids); }, pollIntervalMs: 60_000, addSubjects: false, log: quiet,
+      retryWindowMs: 1000, retryClockSkewMs: 0, now: () => clock,
+    });
+    await r.start();
+    r.stop();
+    set(true);
+    queueSet(t, EVENT.accountDisabled, user('pr3'));
+    await r.pollOnce();
+    clock += 5000;
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 1);
+    await at(-60_000, 'L-between');
+    set(false);
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-old']);
+    assert.equal(await index.containsAsync('L-between'), true);
+  });
+
   it('the retry list is bounded: the oldest is dropped, and that is logged', async () => {
     const { store, set } = flakyStore();
     const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
