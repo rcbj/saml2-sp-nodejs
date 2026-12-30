@@ -1278,7 +1278,7 @@ describe('token cache: bounded redelivery and the legacy replay key', () => {
     const clock = Date.parse('2027-01-06T10:00:00Z');
     const r = new SignalsReceiver({
       transmitter: t.url, sessionIndex: index, onEndSessions: () => {}, pollIntervalMs: 60_000, addSubjects: false, log: quiet,
-      firstFailureMapSize: 1, now: () => clock,
+      failureTrackSize: 1, now: () => clock,
     });
     await r.start();
     r.stop();
@@ -1302,7 +1302,7 @@ describe('token cache: bounded redelivery and the legacy replay key', () => {
     assert.equal(await index.containsAsync('L-ea'), false);
   });
 
-  it('B: each poll tries at most retryBatchSize retry-list events, the next poll goes on after them, and running out is logged once', async () => {
+  it('B: each poll tries at most retryBudget retry-list events, the next poll goes on after them, and running out is logged once', async () => {
     t.queue.clear();
     const inner = new MemorySessionStore();
     let broken = false;
@@ -1321,7 +1321,7 @@ describe('token cache: bounded redelivery and the legacy replay key', () => {
     const { log, lines } = recordingLog();
     const r = new SignalsReceiver({
       transmitter: t.url, sessionIndex: index, onEndSessions: () => {}, pollIntervalMs: 60_000, addSubjects: false, log,
-      retryWindowMs: 0, retryBatchSize: 2,
+      retryWindowMs: 0, retryBudget: 2,
     });
     await r.start();
     r.stop();

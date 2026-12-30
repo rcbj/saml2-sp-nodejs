@@ -49,10 +49,12 @@ export const DEFAULT_RETRY_WINDOW_MS = 15 * 60_000;
 export const DEFAULT_RETRY_LIST_SIZE = 10_000;
 /** Default {@link SignalsReceiverOptions.retryClockSkewMs}: 60 seconds. */
 export const DEFAULT_RETRY_CLOCK_SKEW_MS = 60_000;
-/** Default {@link SignalsReceiverOptions.retryBatchSize}. */
-export const DEFAULT_RETRY_BATCH_SIZE = 100;
-/** Default {@link SignalsReceiverOptions.retryBatchMs}. */
-export const DEFAULT_RETRY_BATCH_MS = 2000;
+/** Default {@link SignalsReceiverOptions.failureTrackSize}. */
+export const DEFAULT_FAILURE_TRACK_SIZE = APPLIED_MAX;
+/** Default {@link SignalsReceiverOptions.retryBudget}. */
+export const DEFAULT_RETRY_BUDGET = 100;
+/** Default {@link SignalsReceiverOptions.retryBudgetMs}. */
+export const DEFAULT_RETRY_BUDGET_MS = 2000;
 /** What setErrs says about a SET refused after the retry window: fixed text, nothing about its subject. */
 const NOT_APPLIED = { err: 'invalid_request', description: 'The event could not be applied' };
 
@@ -141,11 +143,11 @@ export interface SignalsReceiverOptions {
    * How many SETs' first failures the receiver remembers. Default 10000. A SET forgotten here is treated
    * as past the window when it fails again: refused and retry-listed at once, never given a new window.
    */
-  firstFailureMapSize?: number;
+  failureTrackSize?: number;
   /** At most this many retry-list events are tried per poll; the next poll goes on after them. Default 100. */
-  retryBatchSize?: number;
+  retryBudget?: number;
   /** At most this many milliseconds are spent on the retry list per poll. Default 2000. */
-  retryBatchMs?: number;
+  retryBudgetMs?: number;
   /** The clock for `retryWindowMs`, in milliseconds. Default `Date.now`. */
   now?: () => number;
   /** The SAML attribute holding the person's subject. Default iya-sts's (and AD FS's) `nameidentifier` claim. */
@@ -236,9 +238,9 @@ export class SignalsReceiver {
       retryWindowMs: DEFAULT_RETRY_WINDOW_MS,
       retryListSize: DEFAULT_RETRY_LIST_SIZE,
       retryClockSkewMs: DEFAULT_RETRY_CLOCK_SKEW_MS,
-      firstFailureMapSize: APPLIED_MAX,
-      retryBatchSize: DEFAULT_RETRY_BATCH_SIZE,
-      retryBatchMs: DEFAULT_RETRY_BATCH_MS,
+      failureTrackSize: DEFAULT_FAILURE_TRACK_SIZE,
+      retryBudget: DEFAULT_RETRY_BUDGET,
+      retryBudgetMs: DEFAULT_RETRY_BUDGET_MS,
       now: Date.now,
       maxEvents: 50,
       log: console,
@@ -562,7 +564,7 @@ export class SignalsReceiver {
   /** jti -> the events of a SET refused after the retry window, still to be applied. In memory only. */
   readonly #retry = new Map<string, RetryItem[]>();
   #retryCount = 0;
-  /** jtis dropped from #retrying before their window ended, at most `firstFailureMapSize`. */
+  /** jtis dropped from #retrying before their window ended, at most `failureTrackSize`. */
   readonly #pastWindow = new Set<string>();
   /** Whether running out of the retry budget has been logged (again once a pass gets through the list). */
   #budgetLogged = false;
@@ -579,7 +581,7 @@ export class SignalsReceiver {
       // Its mark is taken before anything else is evicted, so making room cannot push it out.
       entry = { first: Number.NaN, removed: [], past: this.#pastWindow.delete(jti) };
       this.#retrying.set(jti, entry);
-      const cap = Math.max(1, this.#o.firstFailureMapSize);
+      const cap = Math.max(1, this.#o.failureTrackSize);
       if (this.#retrying.size > cap) {
         // Forgotten, but not forgiven: a later failure of this SET is past the window.
         const evicted = this.#retrying.keys().next().value!;
@@ -626,17 +628,17 @@ export class SignalsReceiver {
 
   /** Applies each event on the retry list again; one that succeeds leaves the list. */
   /**
-   * Applies events on the retry list again, within a budget per poll (`retryBatchSize` events,
-   * `retryBatchMs`). Each SET tried moves to the back of the list, so the next poll goes on after it; an
+   * Applies events on the retry list again, within a budget per poll (`retryBudget` events,
+   * `retryBudgetMs`). Each SET tried moves to the back of the list, so the next poll goes on after it; an
    * event that succeeds leaves the list.
    */
   async #applyRetryList(): Promise<void> {
     const started = this.#o.now();
-    const budget = Math.max(1, this.#o.retryBatchSize);
+    const budget = Math.max(1, this.#o.retryBudget);
     let tried = 0;
     let spent = false;
     for (const [jti, list] of [...this.#retry]) {
-      if (tried >= budget || this.#o.now() - started >= this.#o.retryBatchMs) {
+      if (tried >= budget || this.#o.now() - started >= this.#o.retryBudgetMs) {
         spent = true;
         break;
       }
