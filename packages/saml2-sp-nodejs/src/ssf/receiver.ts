@@ -20,6 +20,7 @@
 // The poll loop is this module's own timer: it is the receiver, and polling is what an RFC 8936
 // receiver does. stop() ends it.
 
+import { DEFAULT_ABSOLUTE_LIFETIME_MS } from '../cache.ts';
 import { CacheKeyUnavailableError, SamlError } from '../errors.ts';
 import { send, type BackChannelOptions } from '../http.ts';
 import { POLICIES_CHANGED_EVENT, sameThumbprint, wantsEvents, type PepHandle } from '../pep/saml-pep.ts';
@@ -88,6 +89,8 @@ interface RetryItem {
    * yet: the item then stays pending, and the first listing a retry reads becomes the capture.
    */
   captured: Map<string, string> | undefined;
+  /** When the item is dropped unapplied (milliseconds): see {@link SignalsReceiverOptions.absoluteLifetime}. */
+  deadline: number;
 }
 
 /** One verified event, as handed to the application. */
@@ -128,7 +131,11 @@ export interface SignalsReceiverOptions {
   sessionIndex?: SessionIndex;
   /** For the default index: milliseconds a tracked session may go unused. Default `0` (off), so a revocation always finds a session the application never touches. */
   idleTimeout?: number;
-  /** For the default index: milliseconds a tracked session may live. Default 30 days; `0` = off. */
+  /**
+   * For the default index: milliseconds a tracked session may live. Default 30 days; `0` = off. It also
+   * sets the retry deadline: an event on the retry list is dropped unapplied at its first failure plus
+   * `retryWindowMs`, plus this lifetime (30 days when it is off), plus 60 seconds.
+   */
   absoluteLifetime?: number;
   /**
    * For the default index: called with a session's local id when the index is full of live sessions and
@@ -632,7 +639,11 @@ export class SignalsReceiver {
     // skewed or missing iat cannot widen what a late re-apply ends.
     const failedAt = Math.floor(entry.first / 1000);
     const bound = (iat: number | undefined) => (iat === undefined ? failedAt : Math.min(iat, failedAt));
-    this.#retry.set(jti, events.map((event, i) => ({ event, iat: bound(event.iat), removed: removed[i]!, captured: entry.captured[i] })));
+    // Dropped unapplied once nothing it could end can still be live: the first failure, the window, the
+    // sessions' absolute lifetime (30 days when that is off), and a minute.
+    const lifetime = this.#o.absoluteLifetime > 0 ? this.#o.absoluteLifetime : DEFAULT_ABSOLUTE_LIFETIME_MS;
+    const deadline = entry.first + Math.max(0, this.#o.retryWindowMs) + lifetime + 60_000;
+    this.#retry.set(jti, events.map((event, i) => ({ event, iat: bound(event.iat), removed: removed[i]!, captured: entry.captured[i], deadline })));
     this.#retryCount += events.length;
     let dropped = 0;
     while (this.#retryCount > this.#o.retryListSize && this.#retry.size) {
@@ -656,6 +667,15 @@ export class SignalsReceiver {
    */
   async #applyRetryList(): Promise<void> {
     const started = this.#o.now();
+    let expired = 0;
+    for (const [jti, list] of [...this.#retry]) {
+      const live = list.filter((item) => started <= item.deadline);
+      expired += list.length - live.length;
+      this.#retryCount -= list.length - live.length;
+      if (live.length) this.#retry.set(jti, live);
+      else this.#retry.delete(jti);
+    }
+    if (expired) this.#o.log.error('ssf: events past their retry deadline were dropped from the retry list without being applied');
     const budget = Math.max(1, this.#o.retryBudget);
     let tried = 0;
     let spent = false;
@@ -794,9 +814,7 @@ export class SignalsReceiver {
       }
       removed.add(id);
     }
-    if (pending !== undefined && captured && await this.#removeCaptured(pending as CacheKeyUnavailableError, captured)) {
-      pending = undefined;
-    }
+    if (captured && await this.#removeCaptured(captured)) pending = undefined;
     if (pending !== undefined) {
       await this.#tell(event, removed);
       throw pending;
@@ -805,17 +823,16 @@ export class SignalsReceiver {
   }
 
   /**
-   * Past the bound (an event applied again from the retry list): of the entries this lookup could not
-   * read, deletes those captured at the event's first failure that still carry the same sign-in marker,
-   * by compare-and-set. An entry of a newer sign-in (another marker, or not captured) is kept. Answers
-   * whether the lookup's failure is settled by that; false when the index cannot delete by slot.
+   * Past the bound (an event applied again from the retry list): deletes the entries captured at the
+   * event's first failure that still carry the same sign-in marker, by compare-and-set, by their slot
+   * keys, whether or not this lookup listed them again. Any other unreadable entry is a newer sign-in,
+   * and kept. Answers whether the event is settled by that; false when the index cannot delete by slot.
    */
-  async #removeCaptured(err: CacheKeyUnavailableError, captured: Map<string, string>): Promise<boolean> {
+  async #removeCaptured(captured: Map<string, string>): Promise<boolean> {
     const drop = this.#index.removeUnreadable?.bind(this.#index);
-    if (!drop || !err.unreadable) return false;
-    for (const { slot, marker } of err.unreadable) {
-      if (captured.get(slot) === marker) await drop(slot, marker);
-    }
+    if (!drop) return captured.size === 0;
+    for (const [slot, marker] of captured) await drop(slot, marker);
+    captured.clear();
     return true;
   }
 
@@ -895,20 +912,38 @@ export class SignalsReceiver {
    * who owns one of its local sessions, and only the session's own when no owner is known.
    */
   async #ownersSessions(idpSession: string): Promise<string[]> {
-    const named = await this.#index.byIdpSession(idpSession);
+    // Every lookup is made, and what each found is merged: one that could not read every entry does not
+    // lose what the others found. The entries none could read are raised once, at the end.
+    const out = new Set<string>();
+    const unreadable = new Map<string, string>();
+    const merge = async (lookup: () => string[] | Promise<string[]>): Promise<string[]> => {
+      try {
+        const ids = await lookup();
+        for (const id of ids) out.add(id);
+        return ids;
+      } catch (err) {
+        if (!(err instanceof CacheKeyUnavailableError) || !err.readable) throw err;
+        for (const id of err.readable) out.add(id);
+        for (const u of err.unreadable ?? []) unreadable.set(u.slot, u.marker);
+        return err.readable;
+      }
+    };
+    const named = await merge(() => this.#index.byIdpSession(idpSession));
     const of = this.#index.sessionOf?.bind(this.#index);
-    if (!of) return named;
-    const people = new Set<string>();
-    const emails = new Set<string>();
-    for (const id of named) {
-      const owner = await of(id);
-      if (owner?.person) people.add(owner.person);
-      else if (owner?.email) emails.add(owner.email);
+    if (of) {
+      const people = new Set<string>();
+      const emails = new Set<string>();
+      for (const id of named) {
+        const owner = await of(id);
+        if (owner?.person) people.add(owner.person);
+        else if (owner?.email) emails.add(owner.email);
+      }
+      for (const person of people) await merge(() => this.#index.byPerson(person));
+      for (const email of emails) await merge(() => this.#index.byEmail(email));
     }
-    if (!people.size && !emails.size) return named;
-    const out = new Set(named);
-    for (const person of people) for (const id of await this.#index.byPerson(person)) out.add(id);
-    for (const email of emails) for (const id of await this.#index.byEmail(email)) out.add(id);
+    if (unreadable.size) {
+      throw new CacheKeyUnavailableError([...out], [...unreadable].map(([slot, marker]) => ({ slot, marker })));
+    }
     return [...out];
   }
 

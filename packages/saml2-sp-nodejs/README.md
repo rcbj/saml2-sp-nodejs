@@ -137,7 +137,7 @@ await signals.untrack(session.id);
 - **Every SET is verified before anything acts on it**: the signature against the transmitter's JWKS (any algorithm under [Signature algorithms](../../docs/algorithms.md#signature-algorithms); the key is chosen by `kid`, never from the token, and must fit the algorithm), `iss`, `aud` (the stream's), `typ` and `jti`. A SET is acknowledged only once handled. One it refuses is reported in `setErrs` and changes nothing. One whose sessions could not be removed from the index is left to be delivered again for `retryWindowMs` (15 minutes), then refused and applied again from memory ([Revocation on Shared Signals](docs/token-cache.md#revocation-on-shared-signals)).
 - **Matching events to sessions.** `track()` records three things from the SAML login:
   - the person's subject, read from `subjectAttribute`, which defaults to iya-sts's (and AD FS's) `nameidentifier` claim and holds `urn:uuid:…`;
-  - their email address;
+  - their email address, as the identity provider asserts it (IdP-asserted; it is not verified here);
   - the IdP session, the assertion's `SessionIndex`, which is the session id a CAEP event names.
 
   A `session-revoked` naming an IdP session ends only the local sessions started from it. An account event (`account-disabled`, `account-purged`, `credential-compromise`, `sessions-revoked`) ends all of the person's local sessions; `endOn: EXTENDED_ENDING_EVENTS` adds `credential-change`, `token-claims-change` and `identifier-changed`. `endOn` changes which types end sessions; every event also goes to the `on(type)` handlers.

@@ -1617,6 +1617,87 @@ describe('token cache: bounded redelivery and the legacy replay key', () => {
     assert.equal(await other.containsAsync('L-u2'), true, 'the later one is kept');
   });
 
+  it('an account-wide event naming only an IdP session merges every lookup: readable sessions end, and the owner\'s unreadable row is captured and deleted on the next retry', async () => {
+    t.queue.clear();
+    const { store, other, mine } = twoProcesses();
+    await mine.add({ localId: 'L-own', person: 'urn:uuid:merge', idpSession: 'IDP-M' });
+    await mine.add({ localId: 'L-anon', idpSession: 'IDP-M' });
+    await other.add({ localId: 'L-unr', person: 'urn:uuid:merge', idpSession: 'IDP-other' });
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: t.url, sessionIndex: mine, onEndSessions: (ids) => { ended.push(...ids); }, pollIntervalMs: 60_000, addSubjects: false, log: quiet, retryWindowMs: 0 });
+    await r.start();
+    r.stop();
+    queueSet(t, EVENT.accountDisabled, { format: 'complex', session: { format: 'opaque', id: 'IDP-M' } });
+    await r.pollOnce();
+    assert.deepEqual(ended.sort(), ['L-anon', 'L-own'], 'the readable sessions end and are reported');
+    assert.equal(r.retryListLength, 1, 'the unreadable row keeps the event on the retry list');
+    assert.equal(await other.containsAsync('L-unr'), true);
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 0);
+    assert.equal(await other.containsAsync('L-unr'), false, 'deleted by its marker');
+    assert.equal(store.size, 0);
+  });
+
+  it('D: an event past its retry deadline is dropped unapplied and logged once; one inside its deadline is applied', async () => {
+    t.queue.clear();
+    const { store, set } = flakyStore();
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: staticKeys() });
+    await index.add({ localId: 'L-dA', person: 'urn:uuid:dl-a' });
+    await index.add({ localId: 'L-dB', person: 'urn:uuid:dl-b' });
+    const start = Date.now();
+    let clock = start;
+    const { log, lines } = recordingLog();
+    const r = new SignalsReceiver({
+      transmitter: t.url, sessionIndex: index, onEndSessions: () => {}, pollIntervalMs: 60_000, addSubjects: false, log,
+      retryWindowMs: 0, absoluteLifetime: 1000, now: () => clock,
+    });
+    await r.start();
+    r.stop();
+    set(true);
+    queueSet(t, EVENT.accountDisabled, user('dl-a'));
+    await r.pollOnce(); // A: deadline start + 0 + 1000 + 60000
+    clock = start + 30_000;
+    queueSet(t, EVENT.accountDisabled, user('dl-b'));
+    await r.pollOnce(); // B: deadline start + 30000 + 61000
+    assert.equal(r.retryListLength, 2);
+    set(false);
+    clock = start + 61_001;
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 0);
+    assert.equal(await index.containsAsync('L-dA'), true, 'A was dropped, not applied');
+    assert.equal(await index.containsAsync('L-dB'), false, 'B, inside its deadline, was applied');
+    assert.equal(lines.filter((l) => /past their retry deadline/.test(l)).length, 1, 'one line');
+  });
+
+  it('a bare opaque subject is the subject identifier: it ends the person\'s sessions, never a session of that id', async () => {
+    t.queue.clear();
+    const index = new MemorySessionIndex();
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: t.url, sessionIndex: index, onEndSessions: (ids) => { ended.push(...ids); }, pollIntervalMs: 60_000, addSubjects: false, log: quiet });
+    await r.start();
+    r.stop();
+    const seed = () => {
+      index.add({ localId: 'L-o1', person: 'urn:uuid:opq', idpSession: 'IDP-o1' });
+      index.add({ localId: 'L-o2', person: 'urn:uuid:opq', idpSession: 'IDP-o2' });
+    };
+    seed();
+    queueSet(t, EVENT.accountDisabled, { format: 'opaque', id: 'IDP-o1' });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended, [], 'an opaque id equal to a session id ends nothing');
+    queueSet(t, EVENT.accountDisabled, { format: 'opaque', id: 'urn:uuid:opq' });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended.sort(), ['L-o1', 'L-o2']);
+    ended.length = 0;
+    seed();
+    queueSet(t, EVENT.accountDisabled, { format: 'complex', user: { format: 'opaque', id: 'urn:uuid:opq' } });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended.sort(), ['L-o1', 'L-o2'], 'a complex subject whose user is opaque');
+  });
+
   it('unreadable d: removeUnreadable does not delete a row that changed between the read and the delete', async () => {
     const inner = new MemorySessionStore();
     let swap: (() => void) | undefined;
