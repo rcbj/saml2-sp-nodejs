@@ -642,7 +642,13 @@ export class StoreSessionIndex implements SessionIndex {
         // Its memberships are unlinked when the row opens; otherwise the next lookup that finds the slot
         // empty prunes them.
         const d = await this.#tryOpen(slot, e);
-        if (d) await this.#unlink(slot, d);
+        if (d) {
+          try {
+            await this.#unlink(slot, d);
+          } catch {
+            // The row is already gone; a membership left behind is pruned by the next lookup.
+          }
+        }
         return;
       }
     }

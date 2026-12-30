@@ -309,7 +309,14 @@ export class SignalsReceiver {
       // a provider that failed) is deleted without being decrypted, and no Remove Subject is sent for it,
       // since nothing in it can be read.
       if (!(err instanceof CacheKeyUnavailableError)) throw err;
-      await this.#index.remove(localId);
+      try {
+        await this.#index.remove(localId);
+      } catch (again) {
+        // Not even the slot can be named (the index key is unavailable): the sign-out still succeeds,
+        // and the entry is left to its lifetime.
+        if (!(again instanceof CacheKeyUnavailableError)) throw again;
+        this.#o.log.warn('ssf: a signed-out session could not be removed from the index because its key is unavailable; it expires with its lifetime');
+      }
     }
   }
 

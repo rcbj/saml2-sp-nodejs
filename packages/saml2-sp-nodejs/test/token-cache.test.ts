@@ -1430,6 +1430,57 @@ describe('token cache: bounded redelivery and the legacy replay key', () => {
     assert.equal(t.subjects.filter((c) => !c.add).length, before, 'no Remove Subject');
   });
 
+  it('a sign-out while the index key is unavailable resolves, logs one fixed warning, and sends no Remove Subject', async () => {
+    t.queue.clear();
+    const store = new MemorySessionStore();
+    const keys = staticKeys();
+    let down = false;
+    const provider = {
+      current: () => keys.current(), byId: (kid: string) => keys.byId(kid),
+      indexKey: () => {
+        if (down) throw new Error('KMS outage');
+        return keys.indexKey();
+      },
+    };
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: provider });
+    const { log, lines } = recordingLog();
+    const r = new SignalsReceiver({ transmitter: t.url, sessionIndex: index, onEndSessions: () => {}, pollIntervalMs: 60_000, log });
+    await r.start();
+    r.stop();
+    await r.track('L-ik', login('ik', 'idp-ik'));
+    await r.pollOnce();
+    const before = t.subjects.filter((c) => !c.add).length;
+    lines.length = 0;
+    down = true;
+    await r.untrack('L-ik');
+    down = false;
+    await r.pollOnce();
+    assert.equal(lines.length, 1, lines.join(' | '));
+    assert.ok(!lines[0]!.includes('L-ik') && !lines[0]!.includes('KMS'));
+    assert.equal(t.subjects.filter((c) => !c.add).length, before, 'no Remove Subject');
+  });
+
+  it('remove() resolves and the row is gone when the key fails only after the delete', async () => {
+    const store = new MemorySessionStore();
+    const keys = staticKeys();
+    let calls = 0;
+    let failAfter = Infinity;
+    const provider = {
+      current: () => keys.current(), byId: (kid: string) => keys.byId(kid),
+      indexKey: () => {
+        if (++calls > failAfter) throw new Error('KMS outage');
+        return keys.indexKey();
+      },
+    };
+    const index = new StoreSessionIndex({ store, cacheKeyProvider: provider });
+    await index.add({ localId: 'L-late', person: 'urn:uuid:late' });
+    calls = 0;
+    failAfter = 1; // the slot is named; unlinking the memberships after the delete fails
+    await index.remove('L-late');
+    assert.equal(store.size, 0, 'the row is gone');
+    assert.ok(calls > 1, 'the key was asked for again after the delete');
+  });
+
   it('the retry list is bounded: the oldest is dropped, and that is logged', async () => {
     t.queue.clear();
     const { store, set } = flakyStore();
