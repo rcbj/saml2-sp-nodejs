@@ -72,15 +72,22 @@ class RemovalFailed extends Error {
  * it are removed when it is applied again, and the local ids already removed from the index whose
  * onEndSessions is still owed.
  */
+/** What one attempt at an event read: the person's list, as unreadable slot key -> sign-in marker. */
+interface Probe {
+  listing?: Map<string, string>;
+}
+
 interface RetryItem {
   event: SignalEvent;
   iat: number | undefined;
   removed: Set<string>;
   /**
    * The entries this process could not read when the event first failed: slot key -> sign-in marker.
-   * Past the bound only these are deleted, and only while they carry the same marker.
+   * Past the bound only these are deleted, and only while they carry the same marker; an unreadable
+   * entry not on it is a newer sign-in, and kept. Undefined while the person's list has not been read
+   * yet: the item then stays pending, and the first listing a retry reads becomes the capture.
    */
-  captured: Map<string, string>;
+  captured: Map<string, string> | undefined;
 }
 
 /** One verified event, as handed to the application. */
@@ -625,7 +632,7 @@ export class SignalsReceiver {
     // skewed or missing iat cannot widen what a late re-apply ends.
     const failedAt = Math.floor(entry.first / 1000);
     const bound = (iat: number | undefined) => (iat === undefined ? failedAt : Math.min(iat, failedAt));
-    this.#retry.set(jti, events.map((event, i) => ({ event, iat: bound(event.iat), removed: removed[i]!, captured: entry.captured[i] ?? new Map() })));
+    this.#retry.set(jti, events.map((event, i) => ({ event, iat: bound(event.iat), removed: removed[i]!, captured: entry.captured[i] })));
     this.#retryCount += events.length;
     let dropped = 0;
     while (this.#retryCount > this.#o.retryListSize && this.#retry.size) {
@@ -665,10 +672,13 @@ export class SignalsReceiver {
         }
         tried++;
         const item = list[0]!;
+        const probe: Probe = {};
         try {
-          await this.#apply(item.event, item.removed, item.iat, item.captured);
+          await this.#apply(item.event, item.removed, item.iat, probe, item.captured);
         } catch {
-          // Still cannot be applied: kept for the next poll. Logged once, when it was refused.
+          // Still cannot be applied: kept for the next poll. Logged once, when it was refused. A capture
+          // that was missing is the first listing read, used from the next retry on.
+          if (item.captured === undefined && probe.listing) item.captured = probe.listing;
           break;
         }
         list.shift();
@@ -725,19 +735,19 @@ export class SignalsReceiver {
     // SET that has to be delivered again does not run a handler twice.
     const removed = this.#retrying.get(jti)?.removed ?? [];
     for (const [i, event] of all.entries()) {
+      const probe: Probe = {};
       try {
-        await this.#apply(event, removed[i] ?? (removed[i] = new Set()), undefined);
-      } catch (err) {
+        await this.#apply(event, removed[i] ?? (removed[i] = new Set()), undefined, probe);
+      } catch {
         // Why it failed is not logged here: the SET is retried, and logged once if it is refused. What
         // was removed before the failure is kept, so the application is still told about it.
         const kept = this.#removedFor(jti, all.length);
         removed.forEach((ids, n) => { for (const id of ids) kept[n]!.add(id); });
-        // The entries it could not read are captured the first time they are seen, with their sign-in
-        // markers: past the bound, only those are deleted.
+        // The first time the person's list is read, its unreadable entries are captured with their
+        // sign-in markers (an empty capture when every entry opened): past the bound, only those are
+        // deleted. A failure before the list was read captures nothing, and the capture stays missing.
         const entry = this.#retrying.get(jti);
-        if (entry && entry.captured[i] === undefined && err instanceof CacheKeyUnavailableError && err.unreadable) {
-          entry.captured[i] = new Map(err.unreadable.map((u) => [u.slot, u.marker]));
-        }
+        if (entry && entry.captured[i] === undefined && probe.listing) entry.captured[i] = probe.listing;
         throw new RemovalFailed(all);
       }
     }
@@ -753,7 +763,7 @@ export class SignalsReceiver {
    * that time, in seconds, plus `retryClockSkewMs` are removed, so a later sign-in is not ended by an
    * old event.
    */
-  async #apply(event: SignalEvent, removed: Set<string>, notAfter: number | undefined, captured?: Map<string, string>): Promise<void> {
+  async #apply(event: SignalEvent, removed: Set<string>, notAfter: number | undefined, probe: Probe, captured?: Map<string, string>): Promise<void> {
     event.ended = false;
     if (!this.#o.endOn.includes(event.type)) {
       event.sessions = await this.#sessionsFor(event.type, event.subject);
@@ -765,10 +775,12 @@ export class SignalsReceiver {
     let pending: unknown;
     try {
       found = await this.#sessionsFor(event.type, event.subject);
+      probe.listing = new Map();
     } catch (err) {
       if (!(err instanceof CacheKeyUnavailableError) || !err.readable) throw err;
       found = err.readable;
       pending = err;
+      probe.listing = new Map((err.unreadable ?? []).map((u) => [u.slot, u.marker]));
     }
     if (notAfter !== undefined) found = await this.#createdBy(found, notAfter);
     for (const id of found) {

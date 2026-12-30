@@ -1580,6 +1580,43 @@ describe('token cache: bounded redelivery and the legacy replay key', () => {
     assert.equal(await other.containsAsync('L-u2'), true);
   });
 
+  it('uncaptured b: a list unreadable at the first failure keeps the event pending; the first listing read becomes the capture, and only that is deleted', async () => {
+    t.queue.clear();
+    const inner = new MemorySessionStore();
+    let broken = false;
+    const store = {
+      get: (s: string) => inner.get(s), set: (s: string, e: never) => inner.set(s, e), delete: (s: string) => inner.delete(s),
+      compareAndSet: (s: string, v: string | undefined, n: never) => inner.compareAndSet(s, v, n),
+      addMember: (n: string, m: string) => inner.addMember(n, m), removeMember: (n: string, m: string) => inner.removeMember(n, m),
+      members: (n: string) => {
+        if (broken) throw new Error('store connection reset');
+        return inner.members(n);
+      },
+    } as unknown as MemorySessionStore;
+    const ik = randomBytes(32);
+    const k1 = randomBytes(32);
+    const other = new StoreSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2: randomBytes(32) }, 'k2', ik) });
+    const mine = new StoreSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', ik) });
+    await other.add({ localId: 'L-u1', person: 'urn:uuid:unc-b' });
+    const r = new SignalsReceiver({ transmitter: t.url, sessionIndex: mine, onEndSessions: () => {}, pollIntervalMs: 60_000, addSubjects: false, log: quiet, retryWindowMs: 0 });
+    await r.start();
+    r.stop();
+    broken = true;
+    queueSet(t, EVENT.accountDisabled, user('unc-b'));
+    await r.pollOnce(); // the list cannot be read: refused, retry-listed, nothing captured
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 1, 'pending while the list is unreadable');
+    broken = false;
+    await r.pollOnce(); // the first listing read becomes the capture
+    assert.equal(r.retryListLength, 1, 'still pending: the listing is only the capture');
+    assert.equal(await other.containsAsync('L-u1'), true);
+    await other.add({ localId: 'L-u2', person: 'urn:uuid:unc-b' }); // after that listing
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 0, 'settled');
+    assert.equal(await other.containsAsync('L-u1'), false, 'the captured entry is deleted by its marker');
+    assert.equal(await other.containsAsync('L-u2'), true, 'the later one is kept');
+  });
+
   it('unreadable d: removeUnreadable does not delete a row that changed between the read and the delete', async () => {
     const inner = new MemorySessionStore();
     let swap: (() => void) | undefined;
