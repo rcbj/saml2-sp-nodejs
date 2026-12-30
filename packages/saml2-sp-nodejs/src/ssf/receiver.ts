@@ -134,7 +134,9 @@ export interface SignalsReceiverOptions {
   /**
    * For the default index: milliseconds a tracked session may live. Default 30 days; `0` = off. It also
    * sets the retry deadline: an event on the retry list is dropped unapplied at its first failure plus
-   * `retryWindowMs`, plus this lifetime (30 days when it is off), plus 60 seconds.
+   * `retryWindowMs`, plus this lifetime (30 days when it is off), plus 60 seconds. With your own
+   * `sessionIndex`, the receiver does not read its lifetime; set this to the index's, or events may leave
+   * the retry list before the sessions they name expire.
    */
   absoluteLifetime?: number;
   /**
