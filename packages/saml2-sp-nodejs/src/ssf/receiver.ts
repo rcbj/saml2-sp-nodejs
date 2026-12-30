@@ -845,7 +845,30 @@ export class SignalsReceiver {
     if (type === EVENT.sessionRevoked && subject.idpSession) return this.#index.byIdpSession(subject.idpSession);
     if (subject.person) return this.#index.byPerson(subject.person);
     if (subject.email) return this.#index.byEmail(subject.email);
+    if (subject.idpSession) return this.#ownersSessions(subject.idpSession);
     return [];
+  }
+
+  /**
+   * An account-wide event that names only an identity provider session: every session of each person
+   * who owns one of its local sessions, and only the session's own when no owner is known.
+   */
+  async #ownersSessions(idpSession: string): Promise<string[]> {
+    const named = await this.#index.byIdpSession(idpSession);
+    const of = this.#index.sessionOf?.bind(this.#index);
+    if (!of) return named;
+    const people = new Set<string>();
+    const emails = new Set<string>();
+    for (const id of named) {
+      const owner = await of(id);
+      if (owner?.person) people.add(owner.person);
+      else if (owner?.email) emails.add(owner.email);
+    }
+    if (!people.size && !emails.size) return named;
+    const out = new Set(named);
+    for (const person of people) for (const id of await this.#index.byPerson(person)) out.add(id);
+    for (const email of emails) for (const id of await this.#index.byEmail(email)) out.add(id);
+    return [...out];
   }
 
   /** Asks the transmitter to send a verification event (SSF 1.0 section 8.1.4.2), to prove the stream end to end. */

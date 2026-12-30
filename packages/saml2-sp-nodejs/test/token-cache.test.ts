@@ -1481,6 +1481,38 @@ describe('token cache: bounded redelivery and the legacy replay key', () => {
     assert.ok(calls > 1, 'the key was asked for again after the delete');
   });
 
+  it('an account-wide event naming only an IdP session ends every session of its owner; an unknown owner ends only that session; session-revoked ends only it', async () => {
+    t.queue.clear();
+    const index = new MemorySessionIndex();
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: t.url, sessionIndex: index, onEndSessions: (ids) => { ended.push(...ids); }, pollIntervalMs: 60_000, addSubjects: false, log: quiet });
+    await r.start();
+    r.stop();
+    const onlySession = (id: string) => ({ format: 'complex', session: { format: 'opaque', id } });
+    index.add({ localId: 'L-S', person: 'urn:uuid:sid-owner', idpSession: 'IDP-S' });
+    index.add({ localId: 'L-T', person: 'urn:uuid:sid-owner', idpSession: 'IDP-T' });
+    index.add({ localId: 'L-bystander', person: 'urn:uuid:someone-else', idpSession: 'IDP-X' });
+    queueSet(t, EVENT.sessionRevoked, onlySession('IDP-S'));
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-S'], 'session-revoked narrows to the named session');
+    ended.length = 0;
+    index.add({ localId: 'L-S', person: 'urn:uuid:sid-owner', idpSession: 'IDP-S' });
+    queueSet(t, EVENT.accountDisabled, onlySession('IDP-S'));
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended.sort(), ['L-S', 'L-T'], 'every session of the owner');
+    assert.equal(index.contains('L-bystander'), true);
+    ended.length = 0;
+    index.add({ localId: 'L-anon', idpSession: 'IDP-anon' });
+    index.add({ localId: 'L-anon-2', idpSession: 'IDP-anon-2' });
+    queueSet(t, EVENT.accountDisabled, onlySession('IDP-anon'));
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-anon'], 'no known owner: only that session');
+    assert.equal(index.contains('L-anon-2'), true);
+  });
+
   it('the retry list is bounded: the oldest is dropped, and that is logged', async () => {
     t.queue.clear();
     const { store, set } = flakyStore();

@@ -63,6 +63,11 @@ export interface SessionIndex {
    * an index without it has every session it finds ended.
    */
   trackedSince?(localId: string): number | undefined | Promise<number | undefined>;
+  /**
+   * The tracked session, left tracked, or undefined when it is not. The receiver uses it to find who
+   * owns a session an account-wide event names by its identity provider session alone.
+   */
+  sessionOf?(localId: string): TrackedSession | undefined | Promise<TrackedSession | undefined>;
 }
 
 /** The index's defaults: no idle timeout (a revocation always finds a session nobody touched), a 30-day absolute lifetime. */
@@ -296,6 +301,11 @@ export class MemorySessionIndex implements SessionIndex {
   trackedSince(localId: string): number | undefined {
     const d = this.#open(this.#slot(localId));
     return d && d.localId === localId ? d.createdAt : undefined;
+  }
+
+  sessionOf(localId: string): TrackedSession | undefined {
+    const d = this.#open(this.#slot(localId));
+    return d && d.localId === localId ? trackedOf(d) : undefined;
   }
 
   /** The tracked session, and it is no longer tracked. */
@@ -676,6 +686,12 @@ export class StoreSessionIndex implements SessionIndex {
     // A row under a kid this process does not hold: not "untracked".
     if (e && !e.d) throw new CacheKeyUnavailableError();
     return e?.d && e.d.localId === localId ? e.d.createdAt : undefined;
+  }
+
+  async sessionOf(localId: string): Promise<TrackedSession | undefined> {
+    const e = await this.#read(await this.#slot(localId));
+    if (e && !e.d) throw new CacheKeyUnavailableError();
+    return e?.d && e.d.localId === localId ? trackedOf(e.d) : undefined;
   }
 
   async takeAsync(localId: string): Promise<TrackedSession | undefined> {
