@@ -68,6 +68,13 @@ export interface SessionIndex {
    * owns a session an account-wide event names by its identity provider session alone.
    */
   sessionOf?(localId: string): TrackedSession | undefined | Promise<TrackedSession | undefined>;
+  /**
+   * Deletes an entry this process cannot read, by its slot key, only while it still carries the sign-in
+   * `marker` it had when a lookup reported it ({@link CacheKeyUnavailableError.unreadable}). Answers
+   * whether it was deleted. The receiver uses it, past the redelivery bound, for entries it captured at
+   * an event's first failure.
+   */
+  removeUnreadable?(slot: string, marker: string): Promise<boolean>;
 }
 
 /** The index's defaults: no idle timeout (a revocation always finds a session nobody touched), a 30-day absolute lifetime. */
@@ -508,6 +515,16 @@ function nextVersion(version: string | undefined): string {
 const CAS_ATTEMPTS = 16;
 
 /**
+ * The sign-in marker of a stored row: the generation part of its version. Every sign-in (add) writes a
+ * fresh one, and a touch or a re-seal keeps it; it is clear metadata, read without decrypting. A version
+ * without a generation (`<count>` alone) is its own marker.
+ */
+export function signInMarker(version: string): string {
+  const dot = version.lastIndexOf('.');
+  return dot > 0 ? version.slice(0, dot) : version;
+}
+
+/**
  * A {@link SessionIndex} over an application's shared {@link SessionStore}. Every method resolves; it
  * has `containsAsync` and `takeAsync` and no synchronous `contains` or `take`, so no caller can mistake
  * a pending answer for a live session.
@@ -623,7 +640,8 @@ export class StoreSessionIndex implements SessionIndex {
     const slot = await this.#slot(d.localId);
     for (let i = 0; i < CAS_ATTEMPTS; i++) {
       const old = await this.#read(slot);
-      const next: StoredEntry = { version: nextVersion(old?.version), value: await this.#value(slot, d) };
+      // A sign-in starts a fresh generation, its marker, even over an entry of the same session.
+      const next: StoredEntry = { version: nextVersion(undefined), value: await this.#value(slot, d) };
       // Linked BEFORE the write, so a crash between the two leaves at most a membership naming an empty
       // slot (pruned later), never a session no lookup can find; and again after it, in case a lookup
       // pruned the membership while the slot was still empty.
@@ -724,14 +742,24 @@ export class StoreSessionIndex implements SessionIndex {
     const now = Date.now();
     const name = setName(await this.#indexKey(), kind, value);
     const out: string[] = [];
-    let unreadable = false;
+    const unreadable: Array<{ slot: string; marker: string }> = [];
     for (const slot of await this.#store.members(name)) {
-      const e = await this.#read(slot);
+      let e: Read;
+      try {
+        e = await this.#read(slot);
+      } catch (err) {
+        // A provider that failed for this row: as unreadable as a kid this process does not hold.
+        if (!(err instanceof CacheKeyUnavailableError)) throw err;
+        const raw = await this.#store.get(slot);
+        if (raw) unreadable.push({ slot, marker: signInMarker(raw.version) });
+        continue;
+      }
       // A row under a kid this process does not hold: not "no rows". The lookup goes on past it, keeping
-      // the row and its membership, and fails ONCE at the end, carrying the ids it could read, so a
-      // revocation ends those and is retried rather than acknowledged as matching nobody.
+      // the row and its membership, and fails ONCE at the end, carrying the ids it could read and the
+      // slots and sign-in markers of those it could not, so a revocation ends what it can and is retried
+      // rather than acknowledged as matching nobody.
       if (e && !e.d) {
-        unreadable = true;
+        unreadable.push({ slot, marker: signInMarker(e.version) });
         continue;
       }
       if (!e?.d || e.d[FIELD[kind]] !== value) {
@@ -744,8 +772,20 @@ export class StoreSessionIndex implements SessionIndex {
       }
       out.push(e.d.localId);
     }
-    if (unreadable) throw new CacheKeyUnavailableError(out);
+    if (unreadable.length) throw new CacheKeyUnavailableError(out, unreadable);
     return out;
+  }
+
+  async removeUnreadable(slot: string, marker: string): Promise<boolean> {
+    for (let i = 0; i < CAS_ATTEMPTS; i++) {
+      const e = await this.#store.get(slot);
+      // Gone, or a newer sign-in: kept.
+      if (!e || signInMarker(e.version) !== marker) return false;
+      // By compare-and-set on the version read: a row that changed meanwhile is read again, never
+      // deleted blindly. Its memberships are pruned by the next lookup that finds the slot empty.
+      if (await this.#cas(slot, e.version, undefined)) return true;
+    }
+    throw new Error('the session index changed under every attempt to remove a session');
   }
 
   byPerson(person: string): Promise<string[]> {

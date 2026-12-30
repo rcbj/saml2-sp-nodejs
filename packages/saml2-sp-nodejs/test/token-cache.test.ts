@@ -1513,6 +1513,105 @@ describe('token cache: bounded redelivery and the legacy replay key', () => {
     assert.equal(index.contains('L-anon-2'), true);
   });
 
+  /** Two processes over one store: `other` holds k2 (and k1), `mine` holds only k1. */
+  function twoProcesses(): { store: MemorySessionStore; other: StoreSessionIndex; mine: StoreSessionIndex; reseal: StoreSessionIndex } {
+    const store = new MemorySessionStore();
+    const ik = randomBytes(32);
+    const k1 = randomBytes(32);
+    const k2 = randomBytes(32);
+    const k3 = randomBytes(32);
+    return {
+      store,
+      other: new StoreSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2 }, 'k2', ik) }),
+      reseal: new StoreSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2, k3 }, 'k3', ik) }),
+      mine: new StoreSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', ik) }),
+    };
+  }
+
+  async function touchAt(index: StoreSessionIndex, id: string, at: number): Promise<void> {
+    const now = mock.method(Date, 'now', () => at);
+    try {
+      assert.equal(await index.containsAsync(id), true);
+    } finally {
+      now.mock.restore();
+    }
+  }
+
+  it('unreadable b: past the bound the retry deletes the captured unreadable entry whose sign-in marker is unchanged, after a touch and a re-seal', async () => {
+    t.queue.clear();
+    const { store, other, reseal, mine } = twoProcesses();
+    await other.add({ localId: 'L-u', person: 'urn:uuid:ur-b' });
+    await mine.add({ localId: 'L-r', person: 'urn:uuid:ur-b' });
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: t.url, sessionIndex: mine, onEndSessions: (ids) => { ended.push(...ids); }, pollIntervalMs: 60_000, addSubjects: false, log: quiet, retryWindowMs: 0 });
+    await r.start();
+    r.stop();
+    queueSet(t, EVENT.accountDisabled, user('ur-b'));
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-r'], 'the readable one is removed and reported');
+    assert.equal(r.retryListLength, 1, 'the unreadable one keeps the event on the retry list');
+    const [[slot, first]] = store.entries();
+    await touchAt(other, 'L-u', Date.now() + 2 * MINUTE); // a touch
+    await touchAt(reseal, 'L-u', Date.now() + 4 * MINUTE); // a re-seal under a key mine does not hold either
+    const resealed = store.get(slot!)!;
+    assert.notEqual(resealed.version, first!.version, 'the row was written twice');
+    assert.equal((resealed.value as { kid?: string }).kid, 'k3');
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 0);
+    assert.equal(store.size, 0, 'the captured entry is deleted');
+  });
+
+  it('unreadable c: past the bound an entry of a newer sign-in, or one not captured, is kept', async () => {
+    t.queue.clear();
+    const { store, other, mine } = twoProcesses();
+    await other.add({ localId: 'L-u', person: 'urn:uuid:ur-c' });
+    const r = new SignalsReceiver({ transmitter: t.url, sessionIndex: mine, onEndSessions: () => {}, pollIntervalMs: 60_000, addSubjects: false, log: quiet, retryWindowMs: 0 });
+    await r.start();
+    r.stop();
+    queueSet(t, EVENT.accountDisabled, user('ur-c'));
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 1);
+    await other.add({ localId: 'L-u', person: 'urn:uuid:ur-c' }); // signed in again: same slot, new marker
+    await other.add({ localId: 'L-u2', person: 'urn:uuid:ur-c' }); // not captured
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 0, 'the event is settled');
+    assert.equal(store.size, 2);
+    assert.equal(await other.containsAsync('L-u'), true);
+    assert.equal(await other.containsAsync('L-u2'), true);
+  });
+
+  it('unreadable d: removeUnreadable does not delete a row that changed between the read and the delete', async () => {
+    const inner = new MemorySessionStore();
+    let swap: (() => void) | undefined;
+    const store = {
+      get: (s: string) => inner.get(s), set: (s: string, e: never) => inner.set(s, e), delete: (s: string) => inner.delete(s),
+      compareAndSet: (s: string, v: string | undefined, n: never) => {
+        if (n === undefined && swap) {
+          const f = swap;
+          swap = undefined;
+          f(); // a new sign-in lands between this delete's read and its write
+        }
+        return inner.compareAndSet(s, v, n);
+      },
+      addMember: (n: string, m: string) => inner.addMember(n, m), removeMember: (n: string, m: string) => inner.removeMember(n, m),
+      members: (n: string) => inner.members(n),
+    } as unknown as MemorySessionStore;
+    const ik = randomBytes(32);
+    const k1 = randomBytes(32);
+    const other = new StoreSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2: randomBytes(32) }, 'k2', ik) });
+    const mine = new StoreSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', ik) });
+    await other.add({ localId: 'L-d', person: 'urn:uuid:ur-d' });
+    let found: { slot: string; marker: string } | undefined;
+    await assert.rejects(mine.byPerson('urn:uuid:ur-d'), (err: unknown) => {
+      found = (err as CacheKeyUnavailableError).unreadable?.[0];
+      return err instanceof CacheKeyUnavailableError;
+    });
+    const [slot, entry] = inner.entries()[0]!;
+    swap = () => inner.set(slot, { ...entry, version: 'newer-sign-in.1' });
+    assert.equal(await mine.removeUnreadable(found!.slot, found!.marker), false);
+    assert.equal(inner.get(slot)!.version, 'newer-sign-in.1', 'kept');
+  });
+
   it('the retry list is bounded: the oldest is dropped, and that is logged', async () => {
     t.queue.clear();
     const { store, set } = flakyStore();

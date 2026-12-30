@@ -71,10 +71,16 @@ export class CacheKeyUnavailableError extends SamlError {
    * Undefined when nothing was looked up.
    */
   readonly readable: string[] | undefined;
+  /**
+   * From the same lookup: each entry it could not read, by its slot key (a hash) and its sign-in marker
+   * (read from the row's clear metadata, never decrypted).
+   */
+  readonly unreadable: Array<{ slot: string; marker: string }> | undefined;
 
-  constructor(readable?: string[]) {
+  constructor(readable?: string[], unreadable?: Array<{ slot: string; marker: string }>) {
     super('cache_key_unavailable', 'the cache key provider is unavailable');
     this.name = 'CacheKeyUnavailableError';
     this.readable = readable;
+    this.unreadable = unreadable;
   }
 }
